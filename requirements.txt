@@ -3,4 +3,5 @@ aiohttp
 python-dotenv
 requests
 flask
+Pillow
 asyncpg
