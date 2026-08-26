@@ -1,5 +1,3 @@
-[file name]: bot3.py
-[file content begin]
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
@@ -6183,4 +6181,3 @@ if not TOKEN:
     raise ValueError("DISCORD_TOKEN environment variable is not set")
 
 BOT.run(TOKEN, reconnect=True)
-[file content end]
