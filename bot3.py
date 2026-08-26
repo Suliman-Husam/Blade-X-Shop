@@ -1,3 +1,5 @@
+[file name]: bot3.py
+[file content begin]
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
@@ -20,6 +22,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 # SQLite (standard library) - PostgreSQL removed
 import sqlite3
+
+# Flask for Render web service
+from flask import Flask
 
 load_dotenv(override=True, encoding='utf-8')
 
@@ -140,6 +145,27 @@ def keep_alive():
     t2.start()
 
 keep_alive()
+
+# ==========================================
+# Minimal Flask Server for Render
+# ==========================================
+
+def start_flask():
+    """Start a minimal Flask server on 0.0.0.0:$PORT."""
+    app = Flask(__name__)
+
+    @app.route('/')
+    def home():
+        return "OK"
+
+    port = int(os.getenv("PORT", 5000))
+    # Disable debug and reloader to avoid duplicate threads
+    app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
+
+# Start Flask in a separate daemon thread to not block the Discord bot
+flask_thread = threading.Thread(target=start_flask, daemon=True)
+flask_thread.start()
+print("[Flask] Started on 0.0.0.0:{}".format(os.getenv("PORT", 5000)))
 
 # ==========================================
 # 1. الإعدادات الأساسية وقاعدة البيانات
@@ -6157,3 +6183,4 @@ if not TOKEN:
     raise ValueError("DISCORD_TOKEN environment variable is not set")
 
 BOT.run(TOKEN, reconnect=True)
+[file content end]
