@@ -288,6 +288,9 @@ async def init_db():
             ('video_reward', None, 80),
         ]
         for key, v_str, v_int in default_config:
+            # Ensure v_str is either None or str (PostgreSQL TEXT column)
+            if v_str is not None:
+                v_str = str(v_str)
             await conn.execute("""
                 INSERT INTO config (key, value_str, value_int)
                 VALUES ($1, $2, $3)
