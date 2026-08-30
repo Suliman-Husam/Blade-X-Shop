@@ -57,6 +57,8 @@ if not DATABASE_URL:
 
 _db_pool: Pool = None
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 async def init_db_pool():
     global _db_pool
     if _db_pool is None:
@@ -1181,7 +1183,7 @@ async def build_advanced_inventory(user_id, guild_id=None, lang="en"):
             FROM users WHERE user_id = $1
         """, user_id)
         if not row:
-            return discord.Embed(title="❌ المستخدم غير موجود", color=discord.Color.red()), None
+            return discord.Embed(title="❌ المستخدم غير موجود", color=discord.Color.red())
         f, s, e, t, g, kamikaze, la, tf, adv_s, ep, balance = row
         rows = await conn.fetch("SELECT effect_type, expire_time FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler', 'joker', 'espresso', 'espresso_pro')", user_id)
     embed = discord.Embed(title="💼**Inventory** 💼", color=discord.Color.blue())
@@ -4161,7 +4163,7 @@ async def check_expired_effects():
     await BOT.wait_until_ready()
     now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
     async with _db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT user_id, guild_id, effect_type, extra_data FROM active_effects WHERE expire_time <= $1 AND expire_time != 'PERMANENT'", now_str)
+        rows = await conn.fetch("SELECT user_id, guild_id, effect_type, extra_data FROM active_effects WHERE expire_time <= $1", now_str)
     for user_id, guild_id, effect_type, extra_data in rows:
         guild = BOT.get_guild(guild_id)
         if guild:
@@ -4770,8 +4772,8 @@ async def user_profile(ctx, member: discord.Member = None):
     embed.add_field(name="📜 آخر العمليات", value=history_text if history_text else "لا يوجد سجل.", inline=False)
     await ctx.send(embed=embed)
 
-@BOT.tree.command(name="user-profile", description="عرض الملف الاقتصادي")
-async def slash_user_profile(interaction: discord.Interaction, member: discord.Member = None):
+# Helper function for profile display (used by both slash commands)
+async def _show_profile_helper(interaction: discord.Interaction, member: discord.Member = None):
     member = member or interaction.user
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", member.id)
@@ -4789,9 +4791,13 @@ async def slash_user_profile(interaction: discord.Interaction, member: discord.M
     embed.add_field(name="📜 آخر العمليات", value=history_text if history_text else "لا يوجد سجل.", inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
+@BOT.tree.command(name="user-profile", description="عرض الملف الاقتصادي")
+async def slash_user_profile(interaction: discord.Interaction, member: discord.Member = None):
+    await _show_profile_helper(interaction, member)
+
 @BOT.tree.command(name="profile", description="عرض الملف الاقتصادي")
 async def slash_profile(interaction: discord.Interaction, member: discord.Member = None):
-    await slash_user_profile(interaction, member)
+    await _show_profile_helper(interaction, member)
 
 @BOT.command(name="give-item")
 @commands.has_permissions(administrator=True)
