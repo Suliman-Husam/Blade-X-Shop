@@ -47,9 +47,18 @@ BUYER_ROLE_IDS = {
 }
 
 def get_user_total_spending(user_id):
+    """Get total spending from the dedicated column, or fallback to logs if not set."""
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
+        # First try to get from total_spent column
+        cursor.execute("SELECT total_spent FROM users WHERE user_id=?", (user_id,))
+        res = cursor.fetchone()
+        if res and res[0] is not None:
+            total = res[0]
+            conn.close()
+            return total
+        # Fallback to parsing logs (for existing users before column was added)
         cursor.execute("""
             SELECT details FROM logs_history 
             WHERE user_id=? AND action_type='PURCHASE'
@@ -65,6 +74,13 @@ def get_user_total_spending(user_id):
                     total += int(amount_str)
             except:
                 pass
+        # Store the computed total in the column for future use
+        if total > 0:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("UPDATE users SET total_spent = ? WHERE user_id=?", (total, user_id))
+            conn.commit()
+            conn.close()
         return total
     except:
         return 0
@@ -178,7 +194,7 @@ INTENTS.guilds = True
 class CustomBot(commands.Bot):
     async def setup_hook(self):
         connector = aiohttp.TCPConnector(
-            ssl=False,
+            ssl=True,  # FIX: Re-enable SSL verification
             enable_cleanup_closed=True,
             force_close=True
         )
@@ -279,7 +295,8 @@ def init_db():
         lucky_arrow_count INTEGER DEFAULT 0,
         time_freeze_count INTEGER DEFAULT 0,
         advanced_shield_count INTEGER DEFAULT 0,
-        espresso_pro_count INTEGER DEFAULT 0
+        espresso_pro_count INTEGER DEFAULT 0,
+        total_spent INTEGER DEFAULT 0
     )''')
     
     cursor.execute('''CREATE TABLE IF NOT EXISTS active_effects (
@@ -368,6 +385,14 @@ def init_db():
         rewarded BOOLEAN DEFAULT 0
     )''')
 
+    # Cooldowns table for persistent cooldowns
+    cursor.execute('''CREATE TABLE IF NOT EXISTS cooldowns (
+        user_id INTEGER,
+        action TEXT,
+        expire_time INTEGER,
+        PRIMARY KEY (user_id, action)
+    )''')
+
     default_config = [
         ('price_flashbang', None, 2500),
         ('price_shield', None, 2000),
@@ -451,7 +476,7 @@ try:
     # Check if columns exist using PRAGMA
     cursor.execute("PRAGMA table_info(users)")
     existing_cols = [row[1] for row in cursor.fetchall()]
-    for col in ['lucky_arrow_count', 'time_freeze_count', 'advanced_shield_count', 'espresso_pro_count']:
+    for col in ['lucky_arrow_count', 'time_freeze_count', 'advanced_shield_count', 'espresso_pro_count', 'total_spent']:
         if col not in existing_cols:
             cursor.execute(f"ALTER TABLE users ADD COLUMN {col} INTEGER DEFAULT 0")
     conn.commit()
@@ -2288,6 +2313,12 @@ class InfoExplanationView(discord.ui.View):
 # ==========================================
 
 _pending_trades = {}
+_trade_locks = {}  # per-trade locks for atomic acceptance
+
+def get_trade_lock(trade_id):
+    if trade_id not in _trade_locks:
+        _trade_locks[trade_id] = asyncio.Lock()
+    return _trade_locks[trade_id]
 
 class TradeModal(discord.ui.Modal):
     def __init__(self, lang_txt):
@@ -2441,6 +2472,8 @@ class TradeModal(discord.ui.Modal):
         else:
             await interaction.followup.send("❌ فشل إرسال رسالة خاصة للعضو!", ephemeral=True)
             _pending_trades.pop(trade_id, None)
+            if trade_id in _trade_locks:
+                del _trade_locks[trade_id]
         
         await schedule_ephemeral_cleanup(interaction)
         # Auto-delete trade response after 5 seconds
@@ -2473,219 +2506,262 @@ class TradeResponseView(discord.ui.View):
 
     @discord.ui.button(label="✅ قبول", style=discord.ButtonStyle.success, custom_id="trade_accept")
     async def accept_trade(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        data = self.get_trade_data()
-        if not data:
-            await interaction.followup.send(self.txt["trade_expired"], ephemeral=True)
-            self.stop()
-            return
-        
-        async with db_lock:
-            conn = get_db_connection()
-            cursor = conn.cursor()
-            for col, qty in data['offer_items'].items():
-                cursor.execute(f"SELECT {col} FROM users WHERE user_id=?", (data['sender_id'],))
-                res = cursor.fetchone()
-                if not res or res[0] < qty:
-                    await interaction.followup.send(f"❌ المرسل لم يعد يملك كمية كافية من {col} (لديه {res[0] if res else 0})", ephemeral=True)
-                    conn.close()
-                    self.stop()
-                    _pending_trades.pop(self.trade_id, None)
-                    return
-            if data['offer_currency'] > 0:
-                cursor.execute("SELECT balance FROM users WHERE user_id=?", (data['sender_id'],))
-                res = cursor.fetchone()
-                if not res or res[0] < data['offer_currency']:
-                    await interaction.followup.send(f"❌ المرسل لم يعد يملك رصيداً كافياً (لديه {res[0] if res else 0})", ephemeral=True)
-                    conn.close()
-                    self.stop()
-                    _pending_trades.pop(self.trade_id, None)
-                    return
-            cursor.execute(f"SELECT {data['requested_col']} FROM users WHERE user_id=?", (data['receiver_id'],))
-            res = cursor.fetchone()
-            if not res or res[0] < data['requested_qty']:
-                await interaction.followup.send(f"❌ أنت لم تعد تملك كمية كافية من {data['requested_col']} (لديك {res[0] if res else 0})", ephemeral=True)
-                conn.close()
+        # Acquire lock for this trade to prevent double processing
+        trade_lock = get_trade_lock(self.trade_id)
+        async with trade_lock:
+            # Re-check trade still exists
+            data = self.get_trade_data()
+            if not data:
+                await interaction.response.send_message(self.txt["trade_expired"], ephemeral=True)
                 self.stop()
-                _pending_trades.pop(self.trade_id, None)
                 return
             
-            for col, qty in data['offer_items'].items():
-                cursor.execute(f"UPDATE users SET {col} = {col} - ? WHERE user_id=?", (qty, data['sender_id']))
-                cursor.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (data['receiver_id'],))
-                cursor.execute(f"UPDATE users SET {col} = {col} + ? WHERE user_id=?", (qty, data['receiver_id']))
-            if data['offer_currency'] > 0:
-                cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id=?", (data['offer_currency'], data['sender_id']))
-                cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (data['offer_currency'], data['receiver_id']))
-            cursor.execute(f"UPDATE users SET {data['requested_col']} = {data['requested_col']} - ? WHERE user_id=?", (data['requested_qty'], data['receiver_id']))
-            cursor.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (data['sender_id'],))
-            cursor.execute(f"UPDATE users SET {data['requested_col']} = {data['requested_col']} + ? WHERE user_id=?", (data['requested_qty'], data['sender_id']))
+            # Only the receiver can accept; already checked in interaction_check but we can double-check
+            if interaction.user.id != data['receiver_id']:
+                await interaction.response.send_message("❌ هذا الزر ليس لك!", ephemeral=True)
+                self.stop()
+                return
             
-            conn.commit()
-            conn.close()
-        
-        await async_log_action(data['sender_id'], "TRADE_ACCEPT", f"تم قبول التداول مع {data['receiver_id']}")
-        await async_log_action(data['receiver_id'], "TRADE_ACCEPT_RECV", f"تم قبول التداول مع {data['sender_id']}")
-        
-        # Send DM to receiver (who accepted) - using bot.get_guild
-        guild = BOT.get_guild(data['guild_id'])
-        if guild is None:
-            await interaction.followup.send("❌ Guild not found.", ephemeral=True)
+            await interaction.response.defer(ephemeral=True)
+            
+            # Re-check sender has required items and receiver has requested items
+            async with db_lock:
+                conn = get_db_connection()
+                cursor = conn.cursor()
+                for col, qty in data['offer_items'].items():
+                    cursor.execute(f"SELECT {col} FROM users WHERE user_id=?", (data['sender_id'],))
+                    res = cursor.fetchone()
+                    if not res or res[0] < qty:
+                        await interaction.followup.send(f"❌ المرسل لم يعد يملك كمية كافية من {col} (لديه {res[0] if res else 0})", ephemeral=True)
+                        conn.close()
+                        self.stop()
+                        _pending_trades.pop(self.trade_id, None)
+                        if self.trade_id in _trade_locks:
+                            del _trade_locks[self.trade_id]
+                        return
+                if data['offer_currency'] > 0:
+                    cursor.execute("SELECT balance FROM users WHERE user_id=?", (data['sender_id'],))
+                    res = cursor.fetchone()
+                    if not res or res[0] < data['offer_currency']:
+                        await interaction.followup.send(f"❌ المرسل لم يعد يملك رصيداً كافياً (لديه {res[0] if res else 0})", ephemeral=True)
+                        conn.close()
+                        self.stop()
+                        _pending_trades.pop(self.trade_id, None)
+                        if self.trade_id in _trade_locks:
+                            del _trade_locks[self.trade_id]
+                        return
+                cursor.execute(f"SELECT {data['requested_col']} FROM users WHERE user_id=?", (data['receiver_id'],))
+                res = cursor.fetchone()
+                if not res or res[0] < data['requested_qty']:
+                    await interaction.followup.send(f"❌ أنت لم تعد تملك كمية كافية من {data['requested_col']} (لديك {res[0] if res else 0})", ephemeral=True)
+                    conn.close()
+                    self.stop()
+                    _pending_trades.pop(self.trade_id, None)
+                    if self.trade_id in _trade_locks:
+                        del _trade_locks[self.trade_id]
+                    return
+                
+                # Perform transfer atomically
+                for col, qty in data['offer_items'].items():
+                    cursor.execute(f"UPDATE users SET {col} = {col} - ? WHERE user_id=?", (qty, data['sender_id']))
+                    cursor.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (data['receiver_id'],))
+                    cursor.execute(f"UPDATE users SET {col} = {col} + ? WHERE user_id=?", (qty, data['receiver_id']))
+                if data['offer_currency'] > 0:
+                    cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id=?", (data['offer_currency'], data['sender_id']))
+                    cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (data['offer_currency'], data['receiver_id']))
+                cursor.execute(f"UPDATE users SET {data['requested_col']} = {data['requested_col']} - ? WHERE user_id=?", (data['requested_qty'], data['receiver_id']))
+                cursor.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (data['sender_id'],))
+                cursor.execute(f"UPDATE users SET {data['requested_col']} = {data['requested_col']} + ? WHERE user_id=?", (data['requested_qty'], data['sender_id']))
+                
+                conn.commit()
+                conn.close()
+            
+            # Log and remove trade
+            await async_log_action(data['sender_id'], "TRADE_ACCEPT", f"تم قبول التداول مع {data['receiver_id']}")
+            await async_log_action(data['receiver_id'], "TRADE_ACCEPT_RECV", f"تم قبول التداول مع {data['sender_id']}")
+            
+            # Send DM to receiver and sender
+            guild = BOT.get_guild(data['guild_id'])
+            if guild is None:
+                await interaction.followup.send("❌ Guild not found.", ephemeral=True)
+                self.stop()
+                _pending_trades.pop(self.trade_id, None)
+                if self.trade_id in _trade_locks:
+                    del _trade_locks[self.trade_id]
+                return
+            
+            receiver = interaction.user
+            sender = guild.get_member(data['sender_id'])
+            if sender is None:
+                try:
+                    sender = await guild.fetch_member(data['sender_id'])
+                except:
+                    sender = None
+            
+            if receiver:
+                embed = discord.Embed(
+                    title="✅ Trade Completed!",
+                    description=self.txt["trade_accept_dm"].format(sender_id=data['sender_id']),
+                    color=discord.Color.green()
+                )
+                try:
+                    await receiver.send(embed=embed)
+                except Exception as e:
+                    print(f"[Trade] Failed to send receiver DM: {e}")
+            
+            if sender:
+                embed = discord.Embed(
+                    title="✅ Trade Completed!",
+                    description=self.txt["trade_sender_accept_dm"].format(receiver_id=interaction.user.id),
+                    color=discord.Color.green()
+                )
+                try:
+                    await sender.send(embed=embed)
+                except Exception as e:
+                    print(f"[Trade] Failed to send sender DM: {e}")
+            
+            await interaction.followup.send("✅ تمت الصفقة بنجاح!", ephemeral=True)
             self.stop()
             _pending_trades.pop(self.trade_id, None)
-            return
-        
-        receiver = interaction.user
-        sender = guild.get_member(data['sender_id'])
-        if sender is None:
+            if self.trade_id in _trade_locks:
+                del _trade_locks[self.trade_id]
+            # Delete the accept response after 5 seconds
+            await asyncio.sleep(5)
             try:
-                sender = await guild.fetch_member(data['sender_id'])
+                msg = await interaction.original_response()
+                await safe_delete_message(msg)
             except:
-                sender = None
-        
-        if receiver:
-            embed = discord.Embed(
-                title="✅ Trade Completed!",
-                description=self.txt["trade_accept_dm"].format(sender_id=data['sender_id']),
-                color=discord.Color.green()
-            )
-            try:
-                await receiver.send(embed=embed)
-            except Exception as e:
-                print(f"[Trade] Failed to send receiver DM: {e}")
-        
-        if sender:
-            embed = discord.Embed(
-                title="✅ Trade Completed!",
-                description=self.txt["trade_sender_accept_dm"].format(receiver_id=interaction.user.id),
-                color=discord.Color.green()
-            )
-            try:
-                await sender.send(embed=embed)
-            except Exception as e:
-                print(f"[Trade] Failed to send sender DM: {e}")
-        
-        await interaction.followup.send("✅ تمت الصفقة بنجاح!", ephemeral=True)
-        self.stop()
-        _pending_trades.pop(self.trade_id, None)
-        # Delete the accept response after 5 seconds
-        await asyncio.sleep(5)
-        try:
-            msg = await interaction.original_response()
-            await safe_delete_message(msg)
-        except:
-            pass
+                pass
 
     @discord.ui.button(label="❌ رفض", style=discord.ButtonStyle.danger, custom_id="trade_decline")
     async def decline_trade(self, interaction: discord.Interaction, button: discord.ui.Button):
-        data = self.get_trade_data()
-        if data:
-            await async_log_action(data['sender_id'], "TRADE_DECLINE", f"رفض {data['receiver_id']} التداول")
-            await async_log_action(data['receiver_id'], "TRADE_DECLINE_RECV", f"رفض التداول مع {data['sender_id']}")
-            
-            # Send DM to receiver (who declined)
+        # Acquire lock to prevent race with accept
+        trade_lock = get_trade_lock(self.trade_id)
+        async with trade_lock:
+            data = self.get_trade_data()
+            if data:
+                # Only receiver can decline; interaction_check already ensures, but double-check
+                if interaction.user.id != data['receiver_id']:
+                    await interaction.response.send_message("❌ هذا الزر ليس لك!", ephemeral=True)
+                    self.stop()
+                    return
+                await async_log_action(data['sender_id'], "TRADE_DECLINE", f"رفض {data['receiver_id']} التداول")
+                await async_log_action(data['receiver_id'], "TRADE_DECLINE_RECV", f"رفض التداول مع {data['sender_id']}")
+                
+                # Send DM to receiver (who declined)
+                try:
+                    receiver = interaction.user
+                    if receiver:
+                        embed = discord.Embed(
+                            title="❌ Trade Declined",
+                            description=self.txt["trade_decline_dm"].format(sender_id=data['sender_id']),
+                            color=discord.Color.red()
+                        )
+                        await receiver.send(embed=embed)
+                except Exception as e:
+                    print(f"[Trade] Failed to send receiver DM: {e}")
+                
+                # Send DM to sender (who requested)
+                guild = BOT.get_guild(data['guild_id'])
+                if guild:
+                    sender = guild.get_member(data['sender_id'])
+                    if sender is None:
+                        try:
+                            sender = await guild.fetch_member(data['sender_id'])
+                        except:
+                            sender = None
+                    if sender:
+                        embed = discord.Embed(
+                            title="❌ Trade Declined",
+                            description=self.txt["trade_sender_decline_dm"].format(receiver_id=interaction.user.id),
+                            color=discord.Color.red()
+                        )
+                        try:
+                            await sender.send(embed=embed)
+                        except Exception as e:
+                            print(f"[Trade] Failed to send sender DM: {e}")
+                
+                _pending_trades.pop(self.trade_id, None)
+                if self.trade_id in _trade_locks:
+                    del _trade_locks[self.trade_id]
+            await interaction.response.send_message("❌ لقد رفضت طلب التداول.", ephemeral=True)
+            self.stop()
+            # Delete after 5 seconds
+            await asyncio.sleep(5)
             try:
-                receiver = interaction.user
-                if receiver:
-                    embed = discord.Embed(
-                        title="❌ Trade Declined",
-                        description=self.txt["trade_decline_dm"].format(sender_id=data['sender_id']),
-                        color=discord.Color.red()
-                    )
-                    await receiver.send(embed=embed)
-            except Exception as e:
-                print(f"[Trade] Failed to send receiver DM: {e}")
-            
-            # Send DM to sender (who requested)
-            guild = BOT.get_guild(data['guild_id'])
-            if guild:
-                sender = guild.get_member(data['sender_id'])
-                if sender is None:
-                    try:
-                        sender = await guild.fetch_member(data['sender_id'])
-                    except:
-                        sender = None
-                if sender:
-                    embed = discord.Embed(
-                        title="❌ Trade Declined",
-                        description=self.txt["trade_sender_decline_dm"].format(receiver_id=interaction.user.id),
-                        color=discord.Color.red()
-                    )
-                    try:
-                        await sender.send(embed=embed)
-                    except Exception as e:
-                        print(f"[Trade] Failed to send sender DM: {e}")
-            
-            _pending_trades.pop(self.trade_id, None)
-        await interaction.response.send_message("❌ لقد رفضت طلب التداول.", ephemeral=True)
-        self.stop()
-        # Delete after 5 seconds
-        await asyncio.sleep(5)
-        try:
-            msg = await interaction.original_response()
-            await safe_delete_message(msg)
-        except:
-            pass
+                msg = await interaction.original_response()
+                await safe_delete_message(msg)
+            except:
+                pass
 
     @discord.ui.button(label="🚨 بلاغ عن نصب", style=discord.ButtonStyle.danger, custom_id="trade_scam")
     async def report_scam(self, interaction: discord.Interaction, button: discord.ui.Button):
-        data = self.get_trade_data()
-        if not data:
-            await interaction.response.send_message(self.txt["trade_expired"], ephemeral=True)
-            return
-        
-        if data.get('reported', False):
-            await interaction.response.send_message(self.txt["scam_already_reported"], ephemeral=True)
-            return
-        
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT balance FROM users WHERE user_id=?", (interaction.user.id,))
-        res = cursor.fetchone()
-        balance = res[0] if res else 1000
-        if balance < 200:
-            await interaction.response.send_message(self.txt["scam_insufficient"], ephemeral=True)
+        # Acquire lock to prevent race with other actions
+        trade_lock = get_trade_lock(self.trade_id)
+        async with trade_lock:
+            data = self.get_trade_data()
+            if not data:
+                await interaction.response.send_message(self.txt["trade_expired"], ephemeral=True)
+                return
+            
+            if data.get('reported', False):
+                await interaction.response.send_message(self.txt["scam_already_reported"], ephemeral=True)
+                return
+            
+            # Only receiver can report scam (or anyone, but we'll stick with receiver)
+            if interaction.user.id != data['receiver_id']:
+                await interaction.response.send_message("❌ هذا الزر ليس لك!", ephemeral=True)
+                return
+            
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT balance FROM users WHERE user_id=?", (interaction.user.id,))
+            res = cursor.fetchone()
+            balance = res[0] if res else 1000
+            if balance < 200:
+                await interaction.response.send_message(self.txt["scam_insufficient"], ephemeral=True)
+                conn.close()
+                return
+            
+            cursor.execute("UPDATE users SET balance = balance - 200 WHERE user_id=?", (interaction.user.id,))
+            conn.commit()
             conn.close()
-            return
-        
-        cursor.execute("UPDATE users SET balance = balance - 200 WHERE user_id=?", (interaction.user.id,))
-        conn.commit()
-        conn.close()
-        
-        data['reported'] = True
-        _pending_trades[self.trade_id] = data
-        await async_log_action(interaction.user.id, "TRADE_SCAM_REPORT", f"أبلغ عن تداول مع {data['sender_id']}")
-        _pending_trades.pop(self.trade_id, None)
-        
-        channel = BOT.get_channel(1257909845382664212)
-        if channel:
-            lang = await async_get_lang(interaction.guild_id)
-            txt = LOCALIZATION[lang]
-            # Fix scam report: attacker is sender, victim is receiver (reporter)
-            embed = discord.Embed(
-                title=txt["scam_report_title"],
-                description=txt["scam_report_desc"].format(
-                    user=f"<@{data['sender_id']}>",  # attacker
-                    target=interaction.user.mention   # victim (reporter)
-                ),
-                color=discord.Color.red()
-            )
+            
+            data['reported'] = True
+            await async_log_action(interaction.user.id, "TRADE_SCAM_REPORT", f"أبلغ عن تداول مع {data['sender_id']}")
+            _pending_trades.pop(self.trade_id, None)
+            if self.trade_id in _trade_locks:
+                del _trade_locks[self.trade_id]
+            
+            channel = BOT.get_channel(1257909845382664212)
+            if channel:
+                lang = await async_get_lang(interaction.guild_id)
+                txt = LOCALIZATION[lang]
+                # Fix scam report: attacker is sender, victim is receiver (reporter)
+                embed = discord.Embed(
+                    title=txt["scam_report_title"],
+                    description=txt["scam_report_desc"].format(
+                        user=f"<@{data['sender_id']}>",  # attacker
+                        target=interaction.user.mention   # victim (reporter)
+                    ),
+                    color=discord.Color.red()
+                )
+                try:
+                    file = discord.File("Trade/scam.png", filename="scam.png")
+                    embed.set_image(url="attachment://scam.png")
+                    await channel.send(embed=embed, file=file)
+                except:
+                    await channel.send(embed=embed)
+            
+            await interaction.response.send_message("🚨 تم إرسال البلاغ! تم خصم 200 BLZ.", ephemeral=True)
+            self.stop()
+            # Delete after 5 seconds
+            await asyncio.sleep(5)
             try:
-                file = discord.File("Trade/scam.png", filename="scam.png")
-                embed.set_image(url="attachment://scam.png")
-                await channel.send(embed=embed, file=file)
+                msg = await interaction.original_response()
+                await safe_delete_message(msg)
             except:
-                await channel.send(embed=embed)
-        
-        await interaction.response.send_message("🚨 تم إرسال البلاغ! تم خصم 200 BLZ.", ephemeral=True)
-        self.stop()
-        # Delete after 5 seconds
-        await asyncio.sleep(5)
-        try:
-            msg = await interaction.original_response()
-            await safe_delete_message(msg)
-        except:
-            pass
+                pass
 
 # ==========================================
 # (تابع من الجزء 1)
@@ -2703,6 +2779,10 @@ class FlashbangModal(discord.ui.Modal):
         self.add_item(self.target_input)
 
     async def on_submit(self, interaction: discord.Interaction):
+        # Add cooldown for flash usage
+        if not check_cooldown(interaction.user.id, 'flashbang_use', 10):
+            await interaction.response.send_message("⏳ انتظر 10 ثوانٍ بين كل استخدام!", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True)
         econ_ban = await async_is_economy_banned(interaction.user.id)
         if econ_ban:
@@ -2852,6 +2932,10 @@ class GhostModal(discord.ui.Modal):
         self.add_item(self.media_input)
 
     async def on_submit(self, interaction: discord.Interaction):
+        # Add cooldown for ghost usage
+        if not check_cooldown(interaction.user.id, 'ghost_use', 5):
+            await interaction.response.send_message("⏳ انتظر 5 ثوانٍ بين كل استخدام!", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True)
         async with db_lock:
             conn = get_db_connection()
@@ -3399,16 +3483,20 @@ def check_daily_purchase_limit(user_id, item_type, quantity=1):
     except:
         return True, 0
 
+# FIX: Use UPSERT to increment daily purchase count
 def record_daily_purchase(user_id, item_type, quantity=1):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
         today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-        cursor.execute(
-            "INSERT OR REPLACE INTO user_daily_limits (user_id, item_type, purchased_today, last_purchase_date) "
-            "VALUES (?, ?, ?, ?)",
-            (user_id, item_type, quantity, today)
-        )
+        # Using UPSERT to add to existing count instead of overwriting
+        cursor.execute("""
+            INSERT INTO user_daily_limits (user_id, item_type, purchased_today, last_purchase_date)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, item_type) DO UPDATE SET
+                purchased_today = purchased_today + excluded.purchased_today,
+                last_purchase_date = excluded.last_purchase_date
+        """, (user_id, item_type, quantity, today))
         conn.commit()
         conn.close()
         return True
@@ -3499,6 +3587,8 @@ async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
             return
         
         cursor.execute("UPDATE users SET balance = balance - ? WHERE user_id=?", (total_price, interaction.user.id))
+        # Update total_spent column for auto-role
+        cursor.execute("UPDATE users SET total_spent = total_spent + ? WHERE user_id=?", (total_price, interaction.user.id))
         msg = None
         
         if item == "smuggle_role":
@@ -3573,12 +3663,8 @@ async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
             cursor.execute(f"UPDATE users SET {col_name} = {col_name} + ? WHERE user_id=?", (quantity, interaction.user.id))
             msg = lang_txt["buy_success"].format(f"{quantity}x {item}", total_price)
         
-        today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-        cursor.execute(
-            "INSERT OR REPLACE INTO user_daily_limits (user_id, item_type, purchased_today, last_purchase_date) "
-            "VALUES (?, ?, ?, ?)",
-            (interaction.user.id, item, quantity, today)
-        )
+        # Record daily purchase (using fixed UPSERT)
+        await async_record_daily_purchase(interaction.user.id, item, quantity)
         
         conn.commit()
         conn.close()
@@ -4248,12 +4334,15 @@ def generate_task_requirements(task_id):
     required = required_map.get(task_id, 10)
     return required, reward_type, reward_value
 
+# FIX: Atomic update for daily task progress
 async def update_daily_task_progress(user_id, task_type, increment=1):
-    """Update progress for a user's daily task if it matches the task type."""
+    """Update progress for a user's daily task if it matches the task type, using atomic update."""
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
         today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+        
+        # First, check if task exists and is not completed/rewarded
         cursor.execute(
             "SELECT task_id, progress, required, completed, rewarded FROM daily_tasks WHERE user_id=? AND assigned_date=?",
             (user_id, today)
@@ -4263,7 +4352,8 @@ async def update_daily_task_progress(user_id, task_type, increment=1):
             conn.close()
             return False
         
-        task_id, progress, required, completed, rewarded = row
+        task_id, current_progress, required, completed, rewarded = row
+        
         # Check if this task matches the type
         task_type_map = {
             "message": [1,2,3,4,5],
@@ -4280,24 +4370,32 @@ async def update_daily_task_progress(user_id, task_type, increment=1):
             conn.close()
             return False
         
-        new_progress = min(progress + increment, required)
-        cursor.execute(
-            "UPDATE daily_tasks SET progress = ? WHERE user_id=? AND assigned_date=?",
-            (new_progress, user_id, today)
-        )
+        # Atomic update: increment progress, cap at required
+        cursor.execute("""
+            UPDATE daily_tasks
+            SET progress = MIN(progress + ?, required)
+            WHERE user_id = ? AND assigned_date = ? AND completed = 0 AND rewarded = 0
+        """, (increment, user_id, today))
         conn.commit()
         
-        # Check if completed
-        if new_progress >= required:
-            cursor.execute(
-                "UPDATE daily_tasks SET completed = 1 WHERE user_id=? AND assigned_date=?",
-                (user_id, today)
-            )
-            conn.commit()
-            conn.close()
-            await complete_daily_task(user_id)
-            return True
-        
+        # Check if completed after update
+        cursor.execute(
+            "SELECT progress, required FROM daily_tasks WHERE user_id=? AND assigned_date=? AND completed=0 AND rewarded=0",
+            (user_id, today)
+        )
+        row2 = cursor.fetchone()
+        if row2:
+            new_progress, req = row2
+            if new_progress >= req:
+                # Mark as completed
+                cursor.execute(
+                    "UPDATE daily_tasks SET completed = 1 WHERE user_id=? AND assigned_date=?",
+                    (user_id, today)
+                )
+                conn.commit()
+                conn.close()
+                await complete_daily_task(user_id)
+                return True
         conn.close()
         return False
     except Exception as e:
@@ -4305,24 +4403,33 @@ async def update_daily_task_progress(user_id, task_type, increment=1):
         return False
 
 async def complete_daily_task(user_id):
-    """Give reward for completed task and send DM."""
+    """Give reward for completed task and send DM, with atomic claim."""
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
         today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+        # Atomically claim reward: update rewarded flag only if not already rewarded
+        cursor.execute("""
+            UPDATE daily_tasks
+            SET rewarded = 1
+            WHERE user_id = ? AND assigned_date = ? AND completed = 1 AND rewarded = 0
+        """, (user_id, today))
+        if cursor.rowcount == 0:
+            conn.close()
+            return  # already rewarded or not completed
+        
+        # Retrieve task details
         cursor.execute(
-            "SELECT task_id, reward_type, reward_value, rewarded FROM daily_tasks WHERE user_id=? AND assigned_date=? AND completed=1",
+            "SELECT task_id, reward_type, reward_value FROM daily_tasks WHERE user_id=? AND assigned_date=?",
             (user_id, today)
         )
         row = cursor.fetchone()
-        if not row or row[3] == 1:
+        if not row:
             conn.close()
             return
-        
-        task_id, reward_type, reward_value, rewarded = row
-        if rewarded:
-            conn.close()
-            return
+        task_id, reward_type, reward_value = row
+        conn.commit()
+        conn.close()
         
         # Give reward
         if reward_type == "blz":
@@ -4356,14 +4463,6 @@ async def complete_daily_task(user_id):
                 conn2.commit()
                 conn2.close()
             await async_log_action(user_id, "DAILY_TASK_COMPLETE", f"Completed daily task {task_id} for {qty}x {reward_type}")
-        
-        # Mark as rewarded
-        cursor.execute(
-            "UPDATE daily_tasks SET rewarded = 1 WHERE user_id=? AND assigned_date=?",
-            (user_id, today)
-        )
-        conn.commit()
-        conn.close()
         
         # Send DM
         try:
@@ -4771,8 +4870,37 @@ def get_user_rank(user_id):
 # ==========================================
 
 COOLDOWNS = {}
+# Set of actions that require persistent cooldown (stored in DB)
+PERSISTENT_COOLDOWN_ACTIONS = {'lucky_arrow', 'lottery', 'gift_shield', 'case', 'flashbang_use', 'ghost_use'}
 
 def check_cooldown(user_id, action, seconds):
+    now = time.time()
+    if action in PERSISTENT_COOLDOWN_ACTIONS:
+        # Check DB
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT expire_time FROM cooldowns WHERE user_id=? AND action=?", (user_id, action))
+            res = cursor.fetchone()
+            conn.close()
+            if res and res[0] > now:
+                return False
+            # Set new cooldown
+            expire = now + seconds
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("INSERT OR REPLACE INTO cooldowns (user_id, action, expire_time) VALUES (?, ?, ?)",
+                           (user_id, action, expire))
+            conn.commit()
+            conn.close()
+            return True
+        except Exception:
+            # Fallback to in-memory
+            return check_in_memory_cooldown(user_id, action, seconds)
+    else:
+        return check_in_memory_cooldown(user_id, action, seconds)
+
+def check_in_memory_cooldown(user_id, action, seconds):
     now = datetime.now(timezone.utc)
     key = f"{user_id}_{action}"
     if key in COOLDOWNS and (now - COOLDOWNS[key]).total_seconds() < seconds:
@@ -4874,6 +5002,24 @@ async def on_message(message):
     
     # Handle message rewards
     if message.attachments:
+        # Add a cooldown for attachment rewards to prevent farming
+        if not check_cooldown(message.author.id, 'attachment_reward', 5):
+            # Still allow daily task tracking but no BLZ reward
+            # Check for media types to track tasks
+            is_image = False
+            is_video = False
+            for att in message.attachments:
+                if att.content_type:
+                    if att.content_type.startswith('image/'):
+                        is_image = True
+                    elif att.content_type.startswith('video/'):
+                        is_video = True
+            if is_image:
+                await update_daily_task_progress(message.author.id, "media", 1)
+            elif is_video:
+                await update_daily_task_progress(message.author.id, "video", 1)
+            await BOT.process_commands(message)
+            return
         # Check for image or video
         is_image = False
         is_video = False
@@ -5431,59 +5577,90 @@ async def trade_cmd(ctx, member: discord.Member, item_name: str, amount: int = 1
 # 9. بقية الأوامر الإدارية والإعداد
 # ==========================================
 
+# Helper to check admin permission in interactions
+async def is_admin_interaction(interaction: discord.Interaction) -> bool:
+    if not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ هذا الأمر يتطلب صلاحيات Administrator.", ephemeral=True)
+        return False
+    return True
+
 @BOT.tree.command(name="edit-panel", description="تغيير نص لوحة التحكم (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
 async def edit_panel(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
     current_ar = await async_get_config_str('info_text_ar')
     current_en = await async_get_config_str('info_text_en')
     modal = EditPanelModal(current_ar, current_en)
     await interaction.response.send_modal(modal)
 
 @BOT.tree.command(name="edit-bday-image", description="تغيير صورة هدية عيد الميلاد (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
 async def edit_bday_image(interaction: discord.Interaction, image_url: str):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     await async_set_config_str('bday_gift_image', image_url)
     await interaction.followup.send("✅ تم تحديث الصورة!", ephemeral=True)
 
 @BOT.tree.command(name="edit-info-ar", description="تعديل نص ال Info بالعربي (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
 async def edit_info_ar(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
     current = await async_get_config_str('info_text_ar')
     modal = SingleLangInfoModal('ar', current)
     await interaction.response.send_modal(modal)
 
 @BOT.tree.command(name="edit-info-en", description="تعديل نص ال Info بالإنجليزي (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
 async def edit_info_en(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
     current = await async_get_config_str('info_text_en')
     modal = SingleLangInfoModal('en', current)
     await interaction.response.send_modal(modal)
 
 @BOT.tree.command(name="edit-info-cp-ar", description="تعديل نص الـ Hub بالعربي (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
 async def edit_info_cp_ar(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
     current = await async_get_config_str('info_text_ar')
     modal = SingleLangInfoModal('ar', current)
     await interaction.response.send_modal(modal)
 
 @BOT.tree.command(name="edit-info-cp-en", description="Edit Hub Info English (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
 async def edit_info_cp_en(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
     current = await async_get_config_str('info_text_en')
     modal = SingleLangInfoModal('en', current)
     await interaction.response.send_modal(modal)
 
 @BOT.tree.command(name="edit-bday-message", description="تعديل نص رسالة B-day gift (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
 async def edit_bday_message(interaction: discord.Interaction, new_text: str):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     await async_set_config_str('bday_gift_message', new_text)
     await interaction.followup.send("✅ تم تحديث الرسالة!", ephemeral=True)
 
 @BOT.tree.command(name="edit-lucky-box", description="تعديل نسب Lucky Box (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
 async def edit_lucky_box(interaction: discord.Interaction, common_percent: int, rare_percent: int, uncle_percent: int, legendary_percent: int):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     if common_percent + rare_percent + uncle_percent + legendary_percent != 100:
         await interaction.followup.send("❌ المجموع يجب أن يكون 100%!", ephemeral=True)
@@ -5495,16 +5672,22 @@ async def edit_lucky_box(interaction: discord.Interaction, common_percent: int, 
     await interaction.followup.send(f"✅ تم تحديث النسب!", ephemeral=True)
 
 @BOT.tree.command(name="admin-lottery-odds", description="تعديل نسب اليانصيب (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.describe(win_percent="نسبة الفوز 0-100")
 @commands.has_permissions(administrator=True)
 async def admin_lottery_odds(interaction: discord.Interaction, win_percent: app_commands.Range[int, 0, 100]):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     await async_set_config_int('lottery_win_percent', int(win_percent))
     await interaction.followup.send(f"✅ تم ضبط نسبة الفوز إلى {win_percent}%!", ephemeral=True)
 
 @BOT.tree.command(name="edit-earning-rates", description="تعديل مكسب الأعضاء (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
 async def edit_earning_rates(interaction: discord.Interaction, message_reward: int, voice_reward: int, interaction_reward: int, image_reward: int, video_reward: int):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     await async_set_config_int('message_reward', message_reward)
     await async_set_config_int('voice_reward', voice_reward)
@@ -5514,9 +5697,12 @@ async def edit_earning_rates(interaction: discord.Interaction, message_reward: i
     await interaction.followup.send(f"✅ تم تحديث المكاسب!", ephemeral=True)
 
 @BOT.tree.command(name="admin-set-daily-offer", description="تعيين عرض اليوم (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.describe(item="اسم الأيتم", discount="نسبة الخصم 0-50")
 @commands.has_permissions(administrator=True)
 async def admin_set_daily_offer(interaction: discord.Interaction, item: str, discount: app_commands.Range[int, 0, 50]):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     valid_items = ['flashbang', 'shield', 'espresso', 'ticket', 'ghost', 'lucky_arrow', 'time_freeze', 'advanced_shield', 'espresso_basic', 'espresso_pro']
     if item.lower() not in valid_items:
@@ -5530,9 +5716,12 @@ async def admin_set_daily_offer(interaction: discord.Interaction, item: str, dis
     await async_log_action(interaction.user.id, "ADMIN_SET_DAILY_OFFER", f"عرض اليوم: {item} @ {discount}%")
 
 @BOT.tree.command(name="admin-set-daily-limit", description="تعيين حد الشراء اليومي (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.describe(item="اسم الأيتم", limit="الحد الأقصى للشراء يومياً")
 @commands.has_permissions(administrator=True)
 async def admin_set_daily_limit(interaction: discord.Interaction, item: str, limit: int):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     valid_items = ['flashbang', 'shield', 'espresso', 'ticket', 'ghost', 'lucky_arrow', 'time_freeze', 'advanced_shield', 'espresso_basic', 'espresso_pro']
     if item.lower() not in valid_items:
@@ -5546,18 +5735,24 @@ async def admin_set_daily_limit(interaction: discord.Interaction, item: str, lim
     await async_log_action(interaction.user.id, "ADMIN_SET_DAILY_LIMIT", f"حد {item}: {limit}")
 
 @BOT.tree.command(name="admin-toggle-joker-avatar", description="تفعيل/تعطيل تغيير صورة البروفايل للجوكر (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.describe(enabled="True لتفعيل، False لتعطيل")
 @commands.has_permissions(administrator=True)
 async def admin_toggle_joker_avatar(interaction: discord.Interaction, enabled: bool):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     await async_set_config_int('joker_avatar_enabled', 1 if enabled else 0)
     await interaction.followup.send(f"✅ تم {'تفعيل' if enabled else 'تعطيل'} تغيير صورة البروفايل للجوكر!", ephemeral=True)
     await async_log_action(interaction.user.id, "ADMIN_TOGGLE_JOKER_AVATAR", f"تفعيل: {enabled}")
 
 @BOT.tree.command(name="admin-set-joker-names", description="تعيين قائمة الأسماء الجاهزة للجوكر (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.describe(names="قائمة الأسماء بصيغة JSON")
 @commands.has_permissions(administrator=True)
 async def admin_set_joker_names(interaction: discord.Interaction, names: str):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     try:
         import json
@@ -5576,9 +5771,12 @@ async def admin_set_joker_names(interaction: discord.Interaction, names: str):
 # ==========================================
 
 @BOT.tree.command(name="use-items-image", description="عرض صورة قسم استخدام الأيتمات (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def use_items_image(interaction: discord.Interaction):
     """Display the use-items-image.png in an embed."""
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=False)  # Public response
     local_image = os.path.join(BASE_DIR, "use-items-image.png")
     if os.path.exists(local_image):
@@ -5882,14 +6080,20 @@ async def set_price(ctx, item_name: str, new_price: int):
 # ==========================================
 
 @BOT.tree.command(name="admin-set-price", description="تعديل أسعار الأيتمات")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_set_price(interaction: discord.Interaction, item_name: str, new_price: int):
+    if not await is_admin_interaction(interaction):
+        return
     normalized = set_item_price(item_name, new_price)
     await interaction.response.send_message(f"⚙️ تم تعديل سعر {normalized} إلى {new_price} BLZ!", ephemeral=True)
 
 @BOT.tree.command(name="admin-give-item", description="منح أيتمات لعضو")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_give_item(interaction: discord.Interaction, member: discord.Member, item_name: str, quantity: int):
+    if not await is_admin_interaction(interaction):
+        return
     db_col = f"{item_name.lower().strip()}_count"
     if "flash" in item_name.lower():
         db_col = "flashbang_count"
@@ -5922,8 +6126,11 @@ async def slash_give_item(interaction: discord.Interaction, member: discord.Memb
         conn.close()
 
 @BOT.tree.command(name="admin-add-steam-key", description="إضافة مفتاح ستيم")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_add_key(interaction: discord.Interaction, game_name: str, steam_key: str):
+    if not await is_admin_interaction(interaction):
+        return
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -5936,8 +6143,11 @@ async def slash_add_key(interaction: discord.Interaction, game_name: str, steam_
         conn.close()
 
 @BOT.tree.command(name="admin-control-panel-image", description="تغيير صورة لوحة التحكم")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_cp_image_change(interaction: discord.Interaction, image_url: str):
+    if not await is_admin_interaction(interaction):
+        return
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("UPDATE config SET value_str=? WHERE key='dashboard_embed_img'", (image_url,))
@@ -5946,8 +6156,11 @@ async def slash_cp_image_change(interaction: discord.Interaction, image_url: str
     await interaction.response.send_message("✅ تم تحديث الصورة!", ephemeral=True)
 
 @BOT.tree.command(name="admin-wipe-user", description="مسح جميع بيانات عضو")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_wipe_user(interaction: discord.Interaction, member: discord.Member):
+    if not await is_admin_interaction(interaction):
+        return
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -5966,8 +6179,11 @@ async def slash_wipe_user(interaction: discord.Interaction, member: discord.Memb
         conn.close()
 
 @BOT.tree.command(name="admin-transfer-coins", description="تحويل عملات بين عضوين")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_transfer_coins(interaction: discord.Interaction, from_member: discord.Member, to_member: discord.Member, amount: int):
+    if not await is_admin_interaction(interaction):
+        return
     if amount <= 0:
         await interaction.response.send_message("❌ المبلغ يجب أن يكون موجباً!", ephemeral=True)
         return
@@ -5991,8 +6207,11 @@ async def slash_transfer_coins(interaction: discord.Interaction, from_member: di
         conn.close()
 
 @BOT.tree.command(name="admin-set-log-channel", description="تعيين قناة السجلات")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_set_log_channel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not await is_admin_interaction(interaction):
+        return
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("UPDATE config SET value_int=? WHERE key='log_channel'", (channel.id,))
@@ -6001,28 +6220,40 @@ async def slash_set_log_channel(interaction: discord.Interaction, channel: disco
     await interaction.response.send_message(f"📝 تم تعيين قناة السجلات: {channel.mention}", ephemeral=True)
 
 @BOT.tree.command(name="auto-role-enable", description="تفعيل نظام الرتب التلقائية (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_auto_role_enable(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
     await async_set_config_int('auto_role_enabled', 1)
     await interaction.response.send_message("✅ تم تفعيل نظام الرتب التلقائية!", ephemeral=True)
 
 @BOT.tree.command(name="auto-role-disable", description="تعطيل نظام الرتب التلقائية (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_auto_role_disable(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
     await async_set_config_int('auto_role_enabled', 0)
     await interaction.response.send_message("❌ تم تعطيل نظام الرتب التلقائية!", ephemeral=True)
 
 @BOT.tree.command(name="auto-role-thresholds", description="تعيين حدود الإنفاق للرتب التلقائية (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_auto_role_thresholds(interaction: discord.Interaction, trusted: int = 5000, pro: int = 15000, master: int = 50000):
+    if not await is_admin_interaction(interaction):
+        return
     await async_set_config_int('trusted_threshold', trusted)
     await async_set_config_int('pro_threshold', pro)
     await async_set_config_int('master_threshold', master)
     await interaction.response.send_message(f"✅ تم تحديث الحدود:\nTrusted: {trusted}\nPro: {pro}\nMaster: {master}", ephemeral=True)
 
 @BOT.tree.command(name="auto-role-check", description="التحقق يدوياً من رتبة عضو (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_auto_role_check(interaction: discord.Interaction, member: discord.Member):
+    if not await is_admin_interaction(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
     try:
         total_spending = await async_get_user_total_spending(member.id)
@@ -6032,8 +6263,11 @@ async def slash_auto_role_check(interaction: discord.Interaction, member: discor
         await interaction.followup.send(f"❌ خطأ: {e}", ephemeral=True)
 
 @BOT.tree.command(name="admin-ban-shop", description="منع عضو من المتجر (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_ban_shop(interaction: discord.Interaction, member: discord.Member, duration_hours: int, reason: str):
+    if not await is_admin_interaction(interaction):
+        return
     if duration_hours <= 0:
         await interaction.response.send_message("❌ المدة يجب أن تكون أكبر من صفر!", ephemeral=True)
         return
@@ -6057,8 +6291,11 @@ async def slash_ban_shop(interaction: discord.Interaction, member: discord.Membe
         conn.close()
 
 @BOT.tree.command(name="admin-unban-shop", description="إلغاء منع عضو من المتجر (Admin only)")
+@app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def slash_unban_shop(interaction: discord.Interaction, member: discord.Member):
+    if not await is_admin_interaction(interaction):
+        return
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
