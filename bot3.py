@@ -230,7 +230,7 @@ async def init_db():
             ('enable_admin_dashboard', None, 0),
             ('admin_dashboard_port', None, 8080),
             ('admin_dashboard_token', "", None),
-            # Improved Info texts (Arabic & English)
+            # Improved Info texts
             ('info_text_ar', 
              "## 📋 دليل Blade X الاقتصادي – الشامل\n\n"
              "### 💰 نظام العملات والمكافآت\n"
@@ -524,6 +524,13 @@ ROLE_SMUGGLER_ID = 1515442831202717706
 ROLE_KAMIKAZE_ID = 1515444835262140516
 ROLE_JOKER_ID = 1515445676975067297
 GHOST_TARGET_CHANNEL_ID = 1257909845382664212
+
+# ==========================================
+# Helper: Unicode combining strikethrough
+# ==========================================
+def strike_text(text: str) -> str:
+    """Apply Unicode combining long stroke overlay (U+0336) to each character."""
+    return ''.join(c + '\u0336' for c in text)
 
 # ==========================================
 # Database Functions (Async PostgreSQL)
@@ -1112,7 +1119,54 @@ async def create_birthday_gift_image(member, amount, message):
 # ==========================================
 UNCLE_SHAMSHON_QUESTIONS = [
     {"ar": "ما هو أكثر شيء محرج حدث لك في المدرسة؟", "en": "What's the most embarrassing thing that happened to you in school?"},
-    # ... (full list as in original, omitted for brevity)
+    {"ar": "هل سبق لك أن ناديت شخصاً باسم خاطئ أمام الجميع؟ ماذا حدث؟", "en": "Have you ever called someone by the wrong name in front of everyone? What happened?"},
+    {"ar": "ما هو أغرب حلم رأيته؟", "en": "What's the weirdest dream you've ever had?"},
+    {"ar": "هل سبق لك أن تقيأت في مكان عام؟ أين؟", "en": "Have you ever thrown up in a public place? Where?"},
+    {"ar": "ما هو أكثر شيء سخيف فعلته وأنت طفل؟", "en": "What's the silliest thing you did as a child?"},
+    {"ar": "هل سبق لك أن نطقت كلمة خاطئة في خطاب رسمي؟ ما هي؟", "en": "Have you ever said the wrong word during a formal speech? What was it?"},
+    {"ar": "ما هو أكثر شيء حرج في هاتفك الآن؟", "en": "What's the most embarrassing thing on your phone right now?"},
+    {"ar": "هل سبق لك أن وقعت أمام شخص تحبه؟", "en": "Have you ever fallen in front of someone you like?"},
+    {"ar": "ما هو أغنى كذبة قلتها لوالديك؟", "en": "What's the biggest lie you ever told your parents?"},
+    {"ar": "هل سبق لك أن سرقت شيئاً صغيراً؟ ماذا؟", "en": "Have you ever stolen something small? What?"},
+    {"ar": "ما هو أكثر شيء محرج في تاريخ البحث لديك؟", "en": "What's the most embarrassing thing in your browser history?"},
+    {"ar": "هل سبق لك أن أرسلت رسالة للشخص الخطأ؟ ماذا كانت؟", "en": "Have you ever sent a message to the wrong person? What was it?"},
+    {"ar": "ما هو أغرب عادة لديك؟", "en": "What's your weirdest habit?"},
+    {"ar": "هل سبق لك أن نطقت باسم حبيبك السابق بالخطأ؟", "en": "Have you ever accidentally called your ex's name?"},
+    {"ar": "ما هو أكثر شيء سخيف اشتريته؟", "en": "What's the silliest thing you've ever bought?"},
+    {"ar": "هل سبق لك أن بكيت في فيلم؟ أي فيلم؟", "en": "Have you ever cried during a movie? Which movie?"},
+    {"ar": "ما هو أكثر شيء محرج قاله لك شخص؟", "en": "What's the most embarrassing thing someone has said to you?"},
+    {"ar": "هل سبق لك أن ناديت معلمك بأبي/أمي؟", "en": "Have you ever called your teacher mom/dad?"},
+    {"ar": "ما هو أغلى شيء كسرته؟", "en": "What's the most expensive thing you've broken?"},
+    {"ar": "هل سبق لك أن أكلت شيئاً من الأرض؟", "en": "Have you ever eaten food off the ground?"},
+    {"ar": "ما هو أكثر شيء محرج في صورك القديمة؟", "en": "What's the most embarrassing thing in your old photos?"},
+    {"ar": "هل سبق لك أن نسيت اسم شخص تعرفه جيداً؟", "en": "Have you ever forgotten the name of someone you know well?"},
+    {"ar": "ما هو أغرب شيء فعلته وأنت نائم؟", "en": "What's the weirdest thing you've done while sleeping?"},
+    {"ar": "هل سبق لك أن ارتديت ملابس من الداخل للخارج؟", "en": "Have you ever worn your underwear inside out?"},
+    {"ar": "ما هو أكثر شيء سخيف قلته في مقابلة عمل؟", "en": "What's the silliest thing you've said in a job interview?"},
+    {"ar": "هل سبق لك أن شربت من كوب شخص آخر دون علمه؟", "en": "Have you ever drunk from someone else's cup without them knowing?"},
+    {"ar": "ما هو أغنى سر تخفيه عن أصدقائك؟", "en": "What's the biggest secret you're hiding from your friends?"},
+    {"ar": "هل سبق لك أن أرسلت صورة للشخص الخطأ؟", "en": "Have you ever sent a photo to the wrong person?"},
+    {"ar": "ما هو أكثر شيء محرج في حسابات التواصل الاجتماعي الخاصة بك؟", "en": "What's the most embarrassing thing on your social media?"},
+    {"ar": "هل سبق لك أن نطقت باسم حيوانك الأليف في مكان عام؟", "en": "Have you ever called your pet's name in public?"},
+    {"ar": "ما هو أغرب شيء فعلته لتنال إعجاب شخص؟", "en": "What's the weirdest thing you've done to impress someone?"},
+    {"ar": "هل سبق لك أن تظاهرت بأنك مريض؟", "en": "Have you ever pretended to be sick?"},
+    {"ar": "ما هو أكثر شيء سخيف فعلته في مطعم؟", "en": "What's the silliest thing you've done in a restaurant?"},
+    {"ar": "هل سبق لك أن رقصت وحدك في غرفتك؟", "en": "Have you ever danced alone in your room?"},
+    {"ar": "ما هو أغلى شيء خسرته؟", "en": "What's the most expensive thing you've lost?"},
+    {"ar": "هل سبق لك أن قمت بشيء محرج في الحمام العام؟", "en": "Have you ever done something embarrassing in a public restroom?"},
+    {"ar": "ما هو أكثر شيء محرج قاله لك طبيب؟", "en": "What's the most embarrassing thing a doctor has said to you?"},
+    {"ar": "هل سبق لك أن ارتديت ملابس لا تناسب الموسم؟", "en": "Have you ever worn clothes that don't fit the season?"},
+    {"ar": "ما هو أغرب شيء فعلته لتهرب من شيء؟", "en": "What's the weirdest thing you've done to avoid something?"},
+    {"ar": "هل سبق لك أن أكلت طعاماً غير مطبوخ؟", "en": "Have you ever eaten raw food?"},
+    {"ar": "ما هو أكثر شيء سخيف قلته لشخص تحبه؟", "en": "What's the silliest thing you've said to someone you like?"},
+    {"ar": "هل سبق لك أن نسيت موعداً مهماً؟", "en": "Have you ever forgotten an important appointment?"},
+    {"ar": "ما هو أغلى شيء سرقته؟", "en": "What's the most expensive thing you've stolen?"},
+    {"ar": "هل سبق لك أن شتمت شخصاً بالخطأ؟", "en": "Have you ever insulted someone by mistake?"},
+    {"ar": "ما هو أكثر شيء محرج في رسائلك الخاصة؟", "en": "What's the most embarrassing thing in your private messages?"},
+    {"ar": "هل سبق لك أن فعلت شيئاً محرجاً أمام جيرانك؟", "en": "Have you ever done something embarrassing in front of your neighbors?"},
+    {"ar": "ما هو أغنى شيء تخفيه عن عائلتك؟", "en": "What's the biggest secret you're hiding from your family?"},
+    {"ar": "هل سبق لك أن قمت بشيء محرج في العمل؟", "en": "Have you ever done something embarrassing at work?"},
+    {"ar": "ما هو أكثر شيء سخيف فعلته في المدرسة؟", "en": "What's the silliest thing you've done in school?"}
 ]
 
 # ==========================================
@@ -2879,7 +2933,7 @@ async def send_item_balance_dm(user: discord.User, action: str, item: str = None
         print(f"[DM] Failed to send DM to {user.id}: {e}")
 
 # ==========================================
-# PROCESS SHOP PURCHASE (FIXED: Joker & Kamikaze permanent)
+# PROCESS SHOP PURCHASE (Fixed for Joker & Kamikaze permanent)
 # ==========================================
 
 async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
@@ -2935,7 +2989,6 @@ async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
                 msg = "🕵️ تم شراء رتبة المهرب لمدة 45 دقيقة!"
             elif item == "kamikaze_role":
                 await conn.execute("UPDATE users SET kamikaze_uses = kamikaze_uses + $1 WHERE user_id = $2", quantity, interaction.user.id)
-                # Give role permanently (no expiration)
                 try:
                     r = interaction.guild.get_role(ROLE_KAMIKAZE_ID)
                     if r and r not in interaction.user.roles:
@@ -2944,7 +2997,6 @@ async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
                     pass
                 msg = "💣 تم شراء رتبة المفجّر (دائمة)!"
             elif item == "joker_role":
-                # Permanent: no expire_time, give role and set troll attempts
                 await conn.execute("UPDATE users SET joker_trolls = 1 WHERE user_id = $1", interaction.user.id)
                 try:
                     r = interaction.guild.get_role(ROLE_JOKER_ID)
@@ -2983,7 +3035,7 @@ async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
             await safe_delete_message(result_msg)
         asyncio.create_task(delete_result())
 
-# --- Shop Dropdown with new discount format ---
+# --- Shop Dropdown with new discount format using combining strikethrough ---
 
 class ShopQuantityModal(discord.ui.Modal):
     def __init__(self, item_key, unit_price, lang_txt, item_display=None):
@@ -3049,13 +3101,15 @@ class ShopDropdown(discord.ui.Select):
             price_display = f"{base_price} BLZ"
             if self.discount_item == item_key and self.discount_percent > 0:
                 final_price = int(base_price * (1 - self.discount_percent / 100))
-                price_display = f"{base_price} BLZ {final_price} BLZ ({self.discount_percent}% OFF!)"
+                struck_original = strike_text(f"{base_price} BLZ")
+                price_display = f"{struck_original} {final_price} BLZ ({self.discount_percent}% OFF!)"
                 is_discounted = True
             elif self.offer_item == item_key and self.offer_discount > 0:
                 final_price = int(base_price * (1 - self.offer_discount / 100))
-                price_display = f"{base_price} BLZ {final_price} BLZ ({self.offer_discount}% OFF!)"
+                struck_original = strike_text(f"{base_price} BLZ")
+                price_display = f"{struck_original} {final_price} BLZ ({self.offer_discount}% OFF!)"
                 is_discounted = True
-            # If not discounted, show only one price (no strikethrough)
+            # If not discounted, show only one price (no strike)
             if not is_discounted:
                 price_display = f"{base_price} BLZ"
 
@@ -3082,7 +3136,6 @@ class ShopDropdown(discord.ui.Select):
             elif "🦹" in display_name:
                 emoji = "🦹"
 
-            # Final label: "Item - PriceDisplay"
             full_label = f"{label} - {price_display}"
             options.append(
                 discord.SelectOption(
@@ -3112,10 +3165,12 @@ class ShopDropdown(discord.ui.Select):
         original_price_display = f"{base_price} BLZ"
         if discount_item == item and discount_percent > 0:
             final_price = int(base_price * (1 - discount_percent / 100))
-            original_price_display = f"{base_price} BLZ {final_price} BLZ ({discount_percent}% OFF!)"
+            struck_original = strike_text(f"{base_price} BLZ")
+            original_price_display = f"{struck_original} {final_price} BLZ ({discount_percent}% OFF!)"
         elif offer_item == item and offer_discount > 0:
             final_price = int(base_price * (1 - offer_discount / 100))
-            original_price_display = f"{base_price} BLZ {final_price} BLZ ({offer_discount}% OFF!)"
+            struck_original = strike_text(f"{base_price} BLZ")
+            original_price_display = f"{struck_original} {final_price} BLZ ({offer_discount}% OFF!)"
         if item in ROLE_SHOP_ITEMS:
             await interaction.response.defer(ephemeral=True)
             view = ConfirmPurchaseView(interaction.user.id, item, 1, final_price, self.lang_txt)
