@@ -878,9 +878,7 @@ async def safe_delete_message(message):
         return
     if not hasattr(message, 'channel') or not hasattr(message, 'id'):
         return
-    # Do not delete DMs
-    if isinstance(message.channel, discord.DMChannel):
-        return
+    # We no longer skip DMs – we can delete our own messages in DMs.
     if await is_protected_hub_message(message.channel.id, message.id):
         return
     try:
@@ -958,13 +956,10 @@ async def build_inventory_message(user_id, guild_id=None, lang="en"):
     role_lines = []
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     for effect_type, expire_time in rows:
-        try:
-            expire = datetime.strptime(expire_time, '%Y-%m-%d %H:%M:%S')
-            if now < expire:
-                label = ROLE_EFFECT_DISPLAY.get(effect_type, effect_type)
-                role_lines.append(f"- {label} (expires {expire_time} UTC)")
-        except Exception:
-            pass
+        # expire_time is already a datetime object from asyncpg
+        if now < expire_time:
+            label = ROLE_EFFECT_DISPLAY.get(effect_type, effect_type)
+            role_lines.append(f"- {label} (expires {expire_time} UTC)")
     if kamikaze_uses and kamikaze_uses > 0:
         role_lines.append(f"- 💣 The Kamikaze ({kamikaze_uses} use{'s' if kamikaze_uses != 1 else ''} left)")
     if role_lines:
@@ -985,24 +980,40 @@ async def alert_steam_key_jackpot(winner: discord.User, game_name: str):
     )
     await dispatch_log_msg(log_channel_id, text=alert)
 
+# ==========================================
+# NEW: send_temporary_dm helper
+# ==========================================
+
+async def send_temporary_dm(user, embed=None, view=None, duration=None, file=None):
+    """Send a temporary DM to a user, optionally deleting after 'duration' seconds."""
+    try:
+        if file is not None:
+            msg = await user.send(embed=embed, view=view, file=file)
+        else:
+            msg = await user.send(embed=embed, view=view)
+        if duration is not None and duration > 0:
+            asyncio.create_task(schedule_delete(msg, duration))
+        return True
+    except discord.Forbidden:
+        return False
+    except Exception:
+        return False
+
 async def schedule_smuggler_role_removal(member: discord.Member, guild_id: int, expire_at: datetime):
-    delay = max(0, (expire_at - datetime.now(timezone.utc)).total_seconds())
+    delay = max(0, (expire_at - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds())
     await asyncio.sleep(delay)
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT expire_time FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler')", member.id)
         if row:
-            try:
-                stored_expire = datetime.strptime(row['expire_time'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
-                if datetime.now(timezone.utc) >= stored_expire:
-                    role = member.guild.get_role(ROLE_SMUGGLER_ID)
-                    if role and role in member.roles:
-                        try:
-                            await member.remove_roles(role, reason="Smuggler role expired (45m)")
-                        except Exception as exc:
-                            print(f"[ERROR] Smuggler role removal failed: {exc}")
-                    await conn.execute("DELETE FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler')", member.id)
-            except Exception as exc:
-                print(f"[ERROR] Smuggler expiry task failed: {exc}")
+            stored_expire = row['expire_time']  # datetime object
+            if datetime.now(timezone.utc).replace(tzinfo=None) >= stored_expire:
+                role = member.guild.get_role(ROLE_SMUGGLER_ID)
+                if role and role in member.roles:
+                    try:
+                        await member.remove_roles(role, reason="Smuggler role expired (45m)")
+                    except Exception as exc:
+                        print(f"[ERROR] Smuggler role removal failed: {exc}")
+                await conn.execute("DELETE FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler')", member.id)
 
 # ==========================================
 # NEW: Enhanced balance update with history (already async)
@@ -1148,15 +1159,11 @@ async def get_expiring_warnings(user_id):
         warnings = []
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         for row in rows:
-            effect_type, expire_str = row
-            try:
-                expire = datetime.strptime(expire_str, '%Y-%m-%d %H:%M:%S')
-                remaining = (expire - now).total_seconds()
-                if 0 < remaining < 600:
-                    minutes = int(remaining / 60)
-                    warnings.append(f"⚠️ {effect_type} ينتهي خلال {minutes} دقيقة")
-            except:
-                pass
+            effect_type, expire = row  # expire is datetime object
+            remaining = (expire - now).total_seconds()
+            if 0 < remaining < 600:
+                minutes = int(remaining / 60)
+                warnings.append(f"⚠️ {effect_type} ينتهي خلال {minutes} دقيقة")
         return warnings
     except:
         return []
@@ -1204,15 +1211,11 @@ async def build_advanced_inventory(user_id, guild_id=None, lang="en"):
         categories["👑 رتب / Roles"].append(f"💣 Kamikaze: {kamikaze} use{'s' if kamikaze != 1 else ''}")
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     for row in rows:
-        effect_type, expire_time = row
-        try:
-            expire = datetime.strptime(expire_time, '%Y-%m-%d %H:%M:%S')
-            if now < expire:
-                label = ROLE_EFFECT_DISPLAY.get(effect_type, effect_type)
-                time_left = int((expire - now).total_seconds() / 60)
-                categories["👑 رتب / Roles"].append(f"{label} ({time_left} min left)")
-        except:
-            pass
+        effect_type, expire = row  # expire is datetime
+        if now < expire:
+            label = ROLE_EFFECT_DISPLAY.get(effect_type, effect_type)
+            time_left = int((expire - now).total_seconds() / 60)
+            categories["👑 رتب / Roles"].append(f"{label} ({time_left} min left)")
     for category, items in categories.items():
         if items:
             embed.add_field(name=category, value="\n".join(items), inline=False)
@@ -1280,8 +1283,7 @@ class InventoryActionView(discord.ui.View):
                         await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
                         return
                     await conn.execute("UPDATE users SET espresso_count = espresso_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc) + timedelta(minutes=15)
-                    expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
                     effect_type = "espresso"
                 else:
                     row = await conn.fetchrow("SELECT espresso_pro_count FROM users WHERE user_id = $1", self.user_id)
@@ -1289,14 +1291,13 @@ class InventoryActionView(discord.ui.View):
                         await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
                         return
                     await conn.execute("UPDATE users SET espresso_pro_count = espresso_pro_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc) + timedelta(minutes=20)
-                    expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
                     effect_type = "espresso_pro"
                 await conn.execute("""
                     INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                     VALUES ($1, $2, $3, $4)
                     ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-                """, self.user_id, self.guild_id, effect_type, expire)
+                """, self.user_id, self.guild_id, effect_type, expire_dt)
         try:
             guild = interaction.guild or BOT.get_guild(self.guild_id)
             if guild:
@@ -1375,8 +1376,7 @@ class EspressoChoiceView(discord.ui.View):
                         await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
                         return
                     await conn.execute("UPDATE users SET espresso_count = espresso_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc) + timedelta(minutes=15)
-                    expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
                     effect_type = "espresso"
                 else:
                     row = await conn.fetchrow("SELECT espresso_pro_count FROM users WHERE user_id = $1", self.user_id)
@@ -1384,14 +1384,13 @@ class EspressoChoiceView(discord.ui.View):
                         await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
                         return
                     await conn.execute("UPDATE users SET espresso_pro_count = espresso_pro_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc) + timedelta(minutes=20)
-                    expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
                     effect_type = "espresso_pro"
                 await conn.execute("""
                     INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                     VALUES ($1, $2, $3, $4)
                     ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-                """, self.user_id, self.guild_id, effect_type, expire)
+                """, self.user_id, self.guild_id, effect_type, expire_dt)
         try:
             guild = interaction.guild or BOT.get_guild(self.guild_id)
             if guild:
@@ -1598,22 +1597,6 @@ async def text_arrow(ctx, target: discord.Member):
 _time_freeze_cache = {}
 _time_freeze_cache_time = {}
 
-def is_time_frozen(user_id):
-    now = time.time()
-    if user_id in _time_freeze_cache:
-        if now - _time_freeze_cache_time.get(user_id, 0) < 10:
-            return _time_freeze_cache[user_id]
-    try:
-        # We'll use async but this function is called from sync contexts sometimes.
-        # We'll use asyncio.run_coroutine_threadsafe if needed.
-        # For simplicity, we'll keep a sync fallback with direct DB query using asyncpg? Not possible.
-        # Instead, we'll make this function async and adjust callers.
-        # For now, we'll keep as sync but use a thread? Better to convert callers to async.
-        # Since this is called from on_message which is async, we'll define async version.
-        raise NotImplementedError("Use async version")
-    except:
-        return False
-
 async def is_time_frozen_async(user_id):
     now = time.time()
     if user_id in _time_freeze_cache:
@@ -1623,12 +1606,9 @@ async def is_time_frozen_async(user_id):
         row = await conn.fetchrow("SELECT expire_time FROM active_effects WHERE user_id = $1 AND effect_type = 'frozen'", user_id)
         frozen = False
         if row:
-            try:
-                expire = datetime.strptime(row['expire_time'], '%Y-%m-%d %H:%M:%S')
-                if datetime.now(timezone.utc).replace(tzinfo=None) < expire:
-                    frozen = True
-            except:
-                pass
+            expire = row['expire_time']  # datetime object
+            if datetime.now(timezone.utc).replace(tzinfo=None) < expire:
+                frozen = True
     _time_freeze_cache[user_id] = frozen
     _time_freeze_cache_time[user_id] = now
     return frozen
@@ -1659,13 +1639,12 @@ async def apply_time_freeze(interaction: discord.Interaction, target: discord.Me
                     await interaction.followup.send(f"❌ {target.mention} مجمد بالفعل!", ephemeral=True)
                 return
             await conn.execute("UPDATE users SET time_freeze_count = time_freeze_count - 1 WHERE user_id = $1", user.id)
-            expire_dt = datetime.now(timezone.utc) + timedelta(minutes=15)
-            expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+            expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
             await conn.execute("""
                 INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                 VALUES ($1, $2, 'frozen', $3)
                 ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-            """, target.id, interaction.guild.id, expire)
+            """, target.id, interaction.guild.id, expire_dt)
     _time_freeze_cache[target.id] = True
     _time_freeze_cache_time[target.id] = time.time()
     await async_log_action(user.id, "TIME_FREEZE", f"جمد {target.name} لمدة 15 دقيقة")
@@ -1713,13 +1692,12 @@ async def text_freeze(ctx, target: discord.Member):
                 await ctx.send(f"❌ {target.mention} مجمد بالفعل!")
                 return
             await conn.execute("UPDATE users SET time_freeze_count = time_freeze_count - 1 WHERE user_id = $1", user.id)
-            expire_dt = datetime.now(timezone.utc) + timedelta(minutes=15)
-            expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+            expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
             await conn.execute("""
                 INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                 VALUES ($1, $2, 'frozen', $3)
                 ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-            """, target.id, ctx.guild.id, expire)
+            """, target.id, ctx.guild.id, expire_dt)
     _time_freeze_cache[target.id] = True
     _time_freeze_cache_time[target.id] = time.time()
     await async_log_action(user.id, "TIME_FREEZE", f"جمد {target.name} لمدة 15 دقيقة")
@@ -2397,13 +2375,12 @@ class FlashbangModal(discord.ui.Modal):
                     except:
                         pass
                     return
-                expire_dt = datetime.now(timezone.utc) + timedelta(minutes=2)
-                expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=2)
                 await conn.execute("""
                     INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                     VALUES ($1, $2, 'flashbang', $3)
                     ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-                """, target_member.id, interaction.guild.id, expire)
+                """, target_member.id, interaction.guild.id, expire_dt)
         await async_log_action(interaction.user.id, "USE_FLASHBANG", f"فلاش {target_member.name}")
         try:
             if target_member.voice:
@@ -2970,13 +2947,12 @@ async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
             await conn.execute("UPDATE users SET total_spent = total_spent + $1 WHERE user_id = $2", total_price, interaction.user.id)
             msg = None
             if item == "smuggle_role":
-                expire_dt = datetime.now(timezone.utc) + timedelta(minutes=45)
-                expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=45)
                 await conn.execute("""
                     INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                     VALUES ($1, $2, 'smuggler', $3)
                     ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-                """, interaction.user.id, interaction.guild.id, expire)
+                """, interaction.user.id, interaction.guild.id, expire_dt)
                 try:
                     r = interaction.guild.get_role(ROLE_SMUGGLER_ID)
                     if r:
@@ -2995,13 +2971,12 @@ async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
                     pass
                 msg = "💣 تم شراء رتبة المفجّر!"
             elif item == "joker_role":
-                expire_dt = datetime.now(timezone.utc) + timedelta(hours=4)
-                expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=4)
                 await conn.execute("""
                     INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                     VALUES ($1, $2, 'joker', $3)
                     ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-                """, interaction.user.id, interaction.guild.id, expire)
+                """, interaction.user.id, interaction.guild.id, expire_dt)
                 await conn.execute("UPDATE users SET joker_trolls = 2 WHERE user_id = $1", interaction.user.id)
                 try:
                     r = interaction.guild.get_role(ROLE_JOKER_ID)
@@ -3079,16 +3054,11 @@ class ShopQuantityModal(discord.ui.Modal):
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 class ShopDropdown(discord.ui.Select):
-    def __init__(self, lang_txt, price_cache=None):
+    def __init__(self, lang_txt, price_cache, top_sold):
         self.lang_txt = lang_txt
         self.price_cache = price_cache or {}
+        self.top_sold = top_sold or []
         options = []
-        # We'll store discount info as attributes for callback
-        self.discount_item = None
-        self.discount_percent = 0
-        self.offer_item = None
-        self.offer_discount = 0
-
         shop_items = [
             ("flashbang", "💥 Flashbang", self.price_cache.get('flashbang', 2500)),
             ("shield", "🛡️ Shield", self.price_cache.get('shield', 2000)),
@@ -3103,7 +3073,6 @@ class ShopDropdown(discord.ui.Select):
             ("kamikaze_role", "💣 Kamikaze Role [1 Use]", self.price_cache.get('kamikaze_role', 700)),
             ("joker_role", "🦹 Joker Role [2 Attempts]", self.price_cache.get('joker_role', 950)),
         ]
-        top_sold = get_top_sold_items()
         for item_key, display_name, price in shop_items:
             label = display_name
             emoji = None
@@ -3127,11 +3096,8 @@ class ShopDropdown(discord.ui.Select):
                 emoji = "💣"
             elif "🦹" in display_name:
                 emoji = "🦹"
-            # We'll handle display of price with discounts in callback by storing original price.
-            # We'll store price in option value? Instead we store in a dict.
-            # We'll build label with placeholder for price.
-            sold_label = f"{EMOJI_FIRE}" if item_key in top_sold else ""
-            label = f"{sold_label} {display_name} - {price} BLZ"  # will be updated later with discount in callback
+            sold_label = f"{EMOJI_FIRE}" if item_key in self.top_sold else ""
+            label = f"{sold_label} {display_name} - {price} BLZ"
             options.append(
                 discord.SelectOption(
                     label=label[:100],
@@ -3161,7 +3127,6 @@ class ShopDropdown(discord.ui.Select):
         original_price_display = f"{base_price} BLZ"
         if discount_item == item and discount_percent > 0:
             final_price = int(base_price * (1 - discount_percent / 100))
-            # Display with strike-through
             original_price_display = f"~~{base_price} BLZ~~ {final_price} BLZ ({discount_percent}% OFF!)"
         elif offer_item == item and offer_discount > 0:
             final_price = int(base_price * (1 - offer_discount / 100))
@@ -3180,13 +3145,6 @@ async def get_top_sold_items(limit=3):
     """Return list of item keys that are most sold (based on purchase logs)."""
     try:
         async with _db_pool.acquire() as conn:
-            # We need to parse the details column of BUY_SHOP logs
-            # Example: "اشترى 5x flashbang بمبلغ 12500" -> item is "flashbang"
-            # We'll use a regex to extract item name.
-            # Since it's a quick fix, we'll count occurrences.
-            # For simplicity, we'll use a query that groups by details and counts.
-            # But details may contain the item name after "x".
-            # We'll fetch all BUY_SHOP logs from last 30 days.
             thirty_days_ago = (datetime.now(timezone.utc) - timedelta(days=30)).strftime('%Y-%m-%d')
             rows = await conn.fetch("""
                 SELECT details
@@ -3196,7 +3154,6 @@ async def get_top_sold_items(limit=3):
             item_count = {}
             import re
             for (details,) in rows:
-                # Extract item name after "x" and before "بمبلغ"
                 match = re.search(r'اشترى\s+\d+x\s+([a-zA-Z_ ]+?)\s+بمبلغ', details)
                 if match:
                     item_name = match.group(1).strip()
@@ -3345,8 +3302,10 @@ class ControlPanelView(discord.ui.View):
         for item in items:
             price_cache[item] = await async_get_price(item)
         lang_txt = await self.get_txt(interaction)
+        # Get top sold items async
+        top_sold = await get_top_sold_items()
         msg = await interaction.followup.send(f"🛒 **المتجر / Shop**\n{EMOJI_COIN} استخدم القائمة للشراء:", ephemeral=True)
-        dropdown = ShopDropdown(lang_txt, price_cache)
+        dropdown = ShopDropdown(lang_txt, price_cache, top_sold)
         view = discord.ui.View()
         view.add_item(dropdown)
         await msg.edit(view=view)
@@ -3813,8 +3772,7 @@ class ItemsSubMenuView(discord.ui.View):
                         await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
                         return
                     await conn.execute("UPDATE users SET espresso_count = espresso_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc) + timedelta(minutes=15)
-                    expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
                     effect_type = "espresso"
                 else:
                     row = await conn.fetchrow("SELECT espresso_pro_count FROM users WHERE user_id = $1", self.user_id)
@@ -3822,14 +3780,13 @@ class ItemsSubMenuView(discord.ui.View):
                         await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
                         return
                     await conn.execute("UPDATE users SET espresso_pro_count = espresso_pro_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc) + timedelta(minutes=20)
-                    expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
                     effect_type = "espresso_pro"
                 await conn.execute("""
                     INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                     VALUES ($1, $2, $3, $4)
                     ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-                """, self.user_id, self.guild_id, effect_type, expire)
+                """, self.user_id, self.guild_id, effect_type, expire_dt)
         await async_log_action(self.user_id, "USE_ESPRESSO", f"Used {espresso_type} from sub-menu")
         try:
             guild = interaction.guild or BOT.get_guild(self.guild_id)
@@ -4107,12 +4064,8 @@ async def has_espresso_multiplier(user_id):
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT expire_time FROM active_effects WHERE user_id = $1 AND effect_type IN ('espresso', 'espresso_pro')", user_id)
             if row:
-                try:
-                    expire = datetime.strptime(row['expire_time'], '%Y-%m-%d %H:%M:%S')
-                    if datetime.now(timezone.utc).replace(tzinfo=None) < expire:
-                        return True
-                except:
-                    pass
+                if datetime.now(timezone.utc).replace(tzinfo=None) < row['expire_time']:
+                    return True
         return False
     except:
         return False
@@ -4121,7 +4074,7 @@ async def get_espresso_multiplier(user_id):
     try:
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT effect_type FROM active_effects WHERE user_id = $1 AND effect_type IN ('espresso', 'espresso_pro') AND expire_time > $2",
-                                      user_id, datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))
+                                      user_id, datetime.now(timezone.utc).replace(tzinfo=None))
             if row:
                 if row['effect_type'] == 'espresso_pro':
                     return 3
@@ -4143,12 +4096,8 @@ async def is_flashbanged(user_id):
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT expire_time FROM active_effects WHERE user_id = $1 AND effect_type = 'flashbang'", user_id)
             if row:
-                try:
-                    expire = datetime.strptime(row['expire_time'], '%Y-%m-%d %H:%M:%S')
-                    if datetime.now(timezone.utc).replace(tzinfo=None) < expire:
-                        return True
-                except:
-                    pass
+                if datetime.now(timezone.utc).replace(tzinfo=None) < row['expire_time']:
+                    return True
         return False
     except:
         return False
@@ -4275,17 +4224,13 @@ async def on_member_update(before, after):
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT trolled_name, expire_time FROM joker_targets WHERE user_id = $1", after.id)
         if row:
-            t_name, exp_str = row
-            try:
-                expire = datetime.strptime(exp_str, '%Y-%m-%d %H:%M:%S')
-                if datetime.now(timezone.utc).replace(tzinfo=None) < expire:
-                    if after.display_name != t_name:
-                        try:
-                            await after.edit(nick=t_name, reason="Joker Target Lock Active")
-                        except:
-                            pass
-            except:
-                pass
+            t_name, exp = row  # exp is datetime
+            if datetime.now(timezone.utc).replace(tzinfo=None) < exp:
+                if after.display_name != t_name:
+                    try:
+                        await after.edit(nick=t_name, reason="Joker Target Lock Active")
+                    except:
+                        pass
 
 # ==========================================
 # 6. المهمات الدورية الخلفية
@@ -4295,7 +4240,7 @@ async def on_member_update(before, after):
 async def check_expired_effects():
     await BOT.wait_until_ready()
     try:
-        now_dt = datetime.now(timezone.utc)
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
         async with _db_pool.acquire() as conn:
             rows = await conn.fetch("SELECT user_id, guild_id, effect_type, extra_data FROM active_effects WHERE expire_time <= $1", now_dt)
         for user_id, guild_id, effect_type, extra_data in rows:
@@ -4602,15 +4547,14 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
         except:
             preset_names = ["😂 بطاطا", "🍟 شيبس", "🤡 مهرج"]
         troll_nick = f"[الملك المشاغب] {new_funny_name}"[:32]
-        expire_dt = datetime.now(timezone.utc) + timedelta(hours=4)
-        expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+        expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=4)
         try:
             await member.edit(nick=troll_nick, reason="Trolled by The Joker!")
             await conn.execute("""
                 INSERT INTO joker_targets (user_id, guild_id, trolled_name, expire_time)
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (user_id) DO UPDATE SET guild_id = EXCLUDED.guild_id, trolled_name = EXCLUDED.trolled_name, expire_time = EXCLUDED.expire_time
-            """, member.id, actor.guild.id, troll_nick, expire)
+            """, member.id, actor.guild.id, troll_nick, expire_dt)
             await conn.execute("UPDATE users SET joker_trolls = joker_trolls - 1 WHERE user_id = $1", actor.id)
             trolls_left -= 1
             public_msg = await reply(f"🤡 تم تغيير اسم {member.mention} إلى **{troll_nick}**! متبقي: {trolls_left} محاولات.")
@@ -4620,8 +4564,7 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
                 await reply(f"👤 {actor.mention} تم سحب رتبة الجوكر!")
             await async_log_action(actor.id, "JOKER_TROLL", f"تغيير اسم {member.name} إلى {troll_nick}")
             try:
-                expiry_dt = datetime.strptime(expire, '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
-                timestamp = int(expiry_dt.timestamp())
+                timestamp = int(expire_dt.timestamp())
                 dm_embed = discord.Embed(title="🃏 تم استخدام Joker عليك!", color=discord.Color.purple())
                 dm_embed.set_author(name=actor.name, icon_url=actor.display_avatar.url)
                 dm_embed.add_field(name="👤 الفاعل", value=actor.mention, inline=True)
@@ -5556,13 +5499,12 @@ async def slash_flash(interaction: discord.Interaction, target: str):
                     pass
                 await interaction.followup.send("🛡️ تم صد الفلاش!", ephemeral=True)
                 return
-            expire_dt = datetime.now(timezone.utc) + timedelta(minutes=2)
-            expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+            expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=2)
             await conn.execute("""
                 INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                 VALUES ($1, $2, 'flashbang', $3)
                 ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-            """, target_member.id, interaction.guild.id, expire)
+            """, target_member.id, interaction.guild.id, expire_dt)
     await async_log_action(interaction.user.id, "USE_FLASHBANG", f"فلاش {target_member.name}")
     try:
         if target_member.voice:
@@ -5666,8 +5608,7 @@ async def use_espresso_slash(interaction: discord.Interaction, espresso_type: st
                     await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
                     return
                 await conn.execute("UPDATE users SET espresso_count = espresso_count - 1 WHERE user_id = $1", interaction.user.id)
-                expire_dt = datetime.now(timezone.utc) + timedelta(minutes=15)
-                expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
                 effect_type = "espresso"
             else:
                 row = await conn.fetchrow("SELECT espresso_pro_count FROM users WHERE user_id = $1", interaction.user.id)
@@ -5675,14 +5616,13 @@ async def use_espresso_slash(interaction: discord.Interaction, espresso_type: st
                     await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
                     return
                 await conn.execute("UPDATE users SET espresso_pro_count = espresso_pro_count - 1 WHERE user_id = $1", interaction.user.id)
-                expire_dt = datetime.now(timezone.utc) + timedelta(minutes=20)
-                expire = expire_dt.strftime('%Y-%m-%d %H:%M:%S')
+                expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
                 effect_type = "espresso_pro"
             await conn.execute("""
                 INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-            """, interaction.user.id, interaction.guild.id, effect_type, expire)
+            """, interaction.user.id, interaction.guild.id, effect_type, expire_dt)
     await async_log_action(interaction.user.id, "USE_ESPRESSO", f"Used {espresso_type}")
     try:
         guild = interaction.guild
