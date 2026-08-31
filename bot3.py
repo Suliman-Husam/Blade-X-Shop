@@ -230,7 +230,6 @@ async def init_db():
             ('enable_admin_dashboard', None, 0),
             ('admin_dashboard_port', None, 8080),
             ('admin_dashboard_token', "", None),
-            # Improved Info texts
             ('info_text_ar', 
              "## 📋 دليل Blade X الاقتصادي – الشامل\n\n"
              "### 💰 نظام العملات والمكافآت\n"
