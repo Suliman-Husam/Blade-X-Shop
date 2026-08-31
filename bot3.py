@@ -557,6 +557,74 @@ async def log_action(user_id, action_type, details):
         except:
             pass
 
+# ==========================================
+# NEW: dispatch_log_msg helper (was missing)
+# ==========================================
+
+async def dispatch_log_msg(channel_id, embed=None, text=None):
+    """Send a message to the log channel."""
+    channel = BOT.get_channel(channel_id)
+    if channel:
+        try:
+            if embed:
+                await channel.send(embed=embed)
+            elif text:
+                await channel.send(text)
+        except Exception as e:
+            print(f"[Log] Failed to dispatch log: {e}")
+
+# ==========================================
+# NEW: check_and_update_buyer_role (was missing)
+# ==========================================
+
+async def check_and_update_buyer_role(member):
+    """Assign buyer roles based on total spending."""
+    # Check if auto-role is enabled
+    enabled = await get_config_int('auto_role_enabled')
+    if not enabled:
+        return
+    total_spent = await get_user_total_spending(member.id)
+    # Get thresholds and role IDs from config (or use defaults)
+    trusted_threshold = await get_config_int('trusted_threshold') or 5000
+    pro_threshold = await get_config_int('pro_threshold') or 15000
+    master_threshold = await get_config_int('master_threshold') or 50000
+    role_buyer_id = await get_config_int('role_buyer_id') or BUYER_ROLE_IDS['buyer']
+    role_trusted_id = await get_config_int('role_trusted_id') or BUYER_ROLE_IDS['trusted']
+    role_pro_id = await get_config_int('role_pro_id') or BUYER_ROLE_IDS['pro']
+    role_master_id = await get_config_int('role_master_id') or BUYER_ROLE_IDS['master']
+
+    guild = member.guild
+    # Assign roles based on spending
+    roles_to_add = []
+    if total_spent >= master_threshold:
+        roles_to_add.append(role_master_id)
+    elif total_spent >= pro_threshold:
+        roles_to_add.append(role_pro_id)
+    elif total_spent >= trusted_threshold:
+        roles_to_add.append(role_trusted_id)
+    else:
+        # Always give buyer role if they have spent anything
+        if total_spent > 0:
+            roles_to_add.append(role_buyer_id)
+
+    # Remove roles that are no longer applicable (to avoid stacking)
+    all_roles = [role_buyer_id, role_trusted_id, role_pro_id, role_master_id]
+    for rid in all_roles:
+        r = guild.get_role(rid)
+        if r:
+            if rid in roles_to_add:
+                if r not in member.roles:
+                    try:
+                        await member.add_roles(r, reason="Auto-role update")
+                    except:
+                        pass
+            else:
+                if r in member.roles:
+                    try:
+                        await member.remove_roles(r, reason="Auto-role update")
+                    except:
+                        pass
+
 async def is_shop_banned(user_id):
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT shop_banned_until, shop_ban_reason FROM users WHERE user_id = $1", user_id)
@@ -1181,7 +1249,8 @@ async def build_advanced_inventory(user_id, guild_id=None, lang="en"):
         f, s, e, t, g, kamikaze, la, tf, adv_s, ep, balance = row
         rows = await conn.fetch("SELECT effect_type, expire_time FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler', 'joker', 'espresso', 'espresso_pro')", user_id)
     embed = discord.Embed(title="💼**Inventory** 💼", color=discord.Color.blue())
-    embed.set_footer(text=f"💰 الرصيد: {balance} BLZ | Balance: {balance} BLZ")
+    # FIX: Show balance only once
+    embed.set_footer(text=f"💰 الرصيد: {balance} BLZ")
     categories = {
         "⚔️ هجومية / Offensive": [],
         "🛡️ دفاعية / Defensive": [],
@@ -3006,7 +3075,8 @@ async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
                 msg = lang_txt["buy_success"].format(f"{quantity}x {item}", total_price)
             await record_daily_purchase(interaction.user.id, item, quantity)
     await async_log_action(interaction.user.id, "BUY_SHOP", f"اشترى {quantity}x {item} بمبلغ {total_price}")
-    await record_purchase(interaction.user.id, total_price, item)
+    # FIX: removed undefined record_purchase call – logs already captured by async_log_action
+    # Auto-role update
     await check_and_update_buyer_role(interaction.user)
     await update_daily_task_progress(interaction.user.id, "shop", 1)
     if msg:
@@ -3054,10 +3124,14 @@ class ShopQuantityModal(discord.ui.Modal):
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 class ShopDropdown(discord.ui.Select):
-    def __init__(self, lang_txt, price_cache, top_sold):
+    def __init__(self, lang_txt, price_cache, top_sold, discount_item=None, discount_percent=0, offer_item=None, offer_discount=0):
         self.lang_txt = lang_txt
         self.price_cache = price_cache or {}
         self.top_sold = top_sold or []
+        self.discount_item = discount_item
+        self.discount_percent = discount_percent
+        self.offer_item = offer_item
+        self.offer_discount = offer_discount
         options = []
         shop_items = [
             ("flashbang", "💥 Flashbang", self.price_cache.get('flashbang', 2500)),
@@ -3073,7 +3147,18 @@ class ShopDropdown(discord.ui.Select):
             ("kamikaze_role", "💣 Kamikaze Role [1 Use]", self.price_cache.get('kamikaze_role', 700)),
             ("joker_role", "🦹 Joker Role [2 Attempts]", self.price_cache.get('joker_role', 950)),
         ]
-        for item_key, display_name, price in shop_items:
+        for item_key, display_name, base_price in shop_items:
+            # Compute final price with discount
+            final_price = base_price
+            price_display = f"{base_price} BLZ"
+            if self.discount_item == item_key and self.discount_percent > 0:
+                final_price = int(base_price * (1 - self.discount_percent / 100))
+                price_display = f"~~{base_price} BLZ~~ {final_price} BLZ ({self.discount_percent}% OFF!)"
+            elif self.offer_item == item_key and self.offer_discount > 0:
+                final_price = int(base_price * (1 - self.offer_discount / 100))
+                price_display = f"~~{base_price} BLZ~~ {final_price} BLZ ({self.offer_discount}% OFF!)"
+            # else keep base price
+
             label = display_name
             emoji = None
             if "💥" in display_name:
@@ -3097,7 +3182,8 @@ class ShopDropdown(discord.ui.Select):
             elif "🦹" in display_name:
                 emoji = "🦹"
             sold_label = f"{EMOJI_FIRE}" if item_key in self.top_sold else ""
-            label = f"{sold_label} {display_name} - {price} BLZ"
+            # Combine sold label and price display
+            label = f"{sold_label} {display_name} - {price_display}"
             options.append(
                 discord.SelectOption(
                     label=label[:100],
@@ -3119,7 +3205,7 @@ class ShopDropdown(discord.ui.Select):
             await interaction.response.send_message(f"❌ محظور اقتصادياً: {econ_ban}", ephemeral=True)
             return
         item = self.values[0]
-        # Apply discounts
+        # Apply discounts (re-fetch to ensure latest, but we could use stored values)
         discount_item, discount_percent = await async_get_current_discount()
         offer_item, offer_discount = await async_get_daily_offer()
         base_price = await async_get_price(item)
@@ -3304,8 +3390,11 @@ class ControlPanelView(discord.ui.View):
         lang_txt = await self.get_txt(interaction)
         # Get top sold items async
         top_sold = await get_top_sold_items()
+        # Get current discounts
+        discount_item, discount_percent = await async_get_current_discount()
+        offer_item, offer_discount = await async_get_daily_offer()
         msg = await interaction.followup.send(f"🛒 **المتجر / Shop**\n{EMOJI_COIN} استخدم القائمة للشراء:", ephemeral=True)
-        dropdown = ShopDropdown(lang_txt, price_cache, top_sold)
+        dropdown = ShopDropdown(lang_txt, price_cache, top_sold, discount_item, discount_percent, offer_item, offer_discount)
         view = discord.ui.View()
         view.add_item(dropdown)
         await msg.edit(view=view)
