@@ -820,6 +820,7 @@ LOCALIZATION = {
         "trade_decline_dm": "❌ **رفضت طلب التداول!**\nلقد رفضت التداول مع <@{sender_id}>.\n\n❌ **Trade declined!**\nYou declined the trade with <@{sender_id}>.",
         "trade_sender_accept_dm": "✅ **قبل <@{receiver_id}> طلب التداول!**\nتم تنفيذ الصفقة بنجاح.\n\n✅ **<@{receiver_id}> accepted your trade request!**\nThe trade was completed successfully.",
         "trade_sender_decline_dm": "❌ **رفض <@{receiver_id}> طلب التداول!**\n\n❌ **<@{receiver_id}> declined your trade request!**",
+        "commands_channel_restricted": "⛔ هذا الأمر مسموح به فقط في قناة الأوامر المخصصة.\nPlease use this command in the designated commands channel.",
     },
     "en": {
         "no_money": f"❌ Insufficient balance! You need {{}} BLZ {EMOJI_COIN}.",
@@ -877,6 +878,7 @@ LOCALIZATION = {
         "trade_decline_dm": "❌ **Trade declined!**\nYou declined the trade with <@{sender_id}>.\n\n❌ **رفضت طلب التداول!**\nلقد رفضت التداول مع <@{sender_id}>.",
         "trade_sender_accept_dm": "✅ **<@{receiver_id}> accepted your trade request!**\nThe trade was completed successfully.\n\n✅ **قبل <@{receiver_id}> طلب التداول!**\nتم تنفيذ الصفقة بنجاح.",
         "trade_sender_decline_dm": "❌ **<@{receiver_id}> declined your trade request!**\n\n❌ **رفض <@{receiver_id}> طلب التداول!**",
+        "commands_channel_restricted": "⛔ This command is only allowed in the designated commands channel.\nهذا الأمر مسموح به فقط في قناة الأوامر المخصصة.",
     }
 }
 
@@ -1333,20 +1335,8 @@ class InventoryActionView(discord.ui.View):
             return
         if not await ensure_user_registered(interaction):
             return
-        async with _db_pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT espresso_count, espresso_pro_count FROM users WHERE user_id = $1", self.user_id)
-            if not row or (row['espresso_count'] == 0 and row['espresso_pro_count'] == 0):
-                await interaction.response.send_message(self.get_txt()["no_item"], ephemeral=True)
-                return
-            espresso_count, espresso_pro_count = row['espresso_count'], row['espresso_pro_count']
-        if espresso_count > 0 and espresso_pro_count == 0:
-            await use_espresso_logic(interaction, self.user_id, self.guild_id, "espresso", self.get_txt())
-        elif espresso_pro_count > 0 and espresso_count == 0:
-            await use_espresso_logic(interaction, self.user_id, self.guild_id, "espresso_pro", self.get_txt())
-        else:
-            view = EspressoChoiceView(self.user_id, self.guild_id, self.lang)
-            embed = discord.Embed(title="☕ اختيار الإسبريسو / Espresso Choice", description=self.get_txt()["espresso_choice_prompt"], color=COLOR_BROWN)
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        # Use shared handler
+        await handle_espresso_use(interaction, self.user_id, self.guild_id, self.get_txt())
 
     @discord.ui.button(emoji=EMOJI_LOTTERY, style=discord.ButtonStyle.primary, label="Ticket")
     async def ticket_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1403,7 +1393,24 @@ class EspressoChoiceView(discord.ui.View):
         await use_espresso_logic(interaction, self.user_id, self.guild_id, selected, self.txt)
         self.stop()
 
-# ---- Espresso shared logic ----
+# ---- Shared espresso handler ----
+async def handle_espresso_use(interaction: discord.Interaction, user_id: int, guild_id: int, lang_txt: dict):
+    """Handle espresso usage: check counts, then either use directly or show choice."""
+    async with _db_pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT espresso_count, espresso_pro_count FROM users WHERE user_id = $1", user_id)
+        if not row or (row['espresso_count'] == 0 and row['espresso_pro_count'] == 0):
+            await interaction.response.send_message(lang_txt["no_item"], ephemeral=True)
+            return
+        espresso_count, espresso_pro_count = row['espresso_count'], row['espresso_pro_count']
+    if espresso_count > 0 and espresso_pro_count == 0:
+        await use_espresso_logic(interaction, user_id, guild_id, "espresso", lang_txt)
+    elif espresso_pro_count > 0 and espresso_count == 0:
+        await use_espresso_logic(interaction, user_id, guild_id, "espresso_pro", lang_txt)
+    else:
+        view = EspressoChoiceView(user_id, guild_id, lang_txt.get('lang', 'en'))  # we need to pass lang code; we'll get from interaction
+        embed = discord.Embed(title="☕ اختيار الإسبريسو / Espresso Choice", description=lang_txt["espresso_choice_prompt"], color=COLOR_BROWN)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
 async def use_espresso_logic(interaction: discord.Interaction, user_id: int, guild_id: int, espresso_type: str, lang_txt: dict):
     async with db_lock:
         async with _db_pool.acquire() as conn:
@@ -1444,6 +1451,26 @@ async def use_espresso_logic(interaction: discord.Interaction, user_id: int, gui
         await interaction.followup.send(lang_txt["espresso_active"], ephemeral=True)
     else:
         await interaction.followup.send(lang_txt["espresso_pro_active"], ephemeral=True)
+
+# ---- Shared command channel functions ----
+async def get_commands_channel():
+    return await get_config_int('commands_channel') or None
+
+async def set_commands_channel(channel_id):
+    await set_config_int('commands_channel', channel_id)
+
+async def check_commands_channel(interaction: discord.Interaction) -> bool:
+    """Check if the interaction is in the allowed commands channel. If not, send error and return False."""
+    allowed_channel = await get_commands_channel()
+    if allowed_channel is None:
+        return True  # No restriction set
+    if interaction.channel_id == allowed_channel:
+        return True
+    # Not allowed: send ephemeral error
+    lang = await get_lang(interaction.guild_id)
+    txt = LOCALIZATION[lang]
+    await interaction.response.send_message(txt["commands_channel_restricted"], ephemeral=True)
+    return False
 
 async def use_ticket_logic(interaction):
     if not await ensure_user_registered(interaction):
@@ -1560,6 +1587,8 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
 async def slash_arrow(interaction: discord.Interaction, target: discord.Member):
     await interaction.response.defer(ephemeral=False)
     if not await ensure_user_registered(interaction):
+        return
+    if not await check_commands_channel(interaction):
         return
     await use_lucky_arrow(interaction, target)
 
@@ -1692,6 +1721,8 @@ async def apply_time_freeze(interaction: discord.Interaction, target: discord.Me
 async def slash_freeze(interaction: discord.Interaction, target: discord.Member):
     await interaction.response.defer(ephemeral=False)
     if not await ensure_user_registered(interaction):
+        return
+    if not await check_commands_channel(interaction):
         return
     await apply_time_freeze(interaction, target)
 
@@ -3703,20 +3734,8 @@ class ItemsSubMenuView(discord.ui.View):
         if not await ensure_user_registered(interaction):
             return
         await interaction.response.defer(ephemeral=True)
-        async with _db_pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT espresso_count, espresso_pro_count FROM users WHERE user_id = $1", self.user_id)
-            if not row or (row['espresso_count'] == 0 and row['espresso_pro_count'] == 0):
-                await interaction.followup.send(self.get_txt()["no_item"], ephemeral=True)
-                return
-            espresso_count, espresso_pro_count = row['espresso_count'], row['espresso_pro_count']
-        if espresso_count > 0 and espresso_pro_count == 0:
-            await use_espresso_logic(interaction, self.user_id, self.guild_id, "espresso", self.get_txt())
-        elif espresso_pro_count > 0 and espresso_count == 0:
-            await use_espresso_logic(interaction, self.user_id, self.guild_id, "espresso_pro", self.get_txt())
-        else:
-            view = EspressoChoiceView(self.user_id, self.guild_id, self.lang)
-            embed = discord.Embed(title="☕ اختيار الإسبريسو / Espresso Choice", description=self.get_txt()["espresso_choice_prompt"], color=COLOR_BROWN)
-            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        # Use shared handler
+        await handle_espresso_use(interaction, self.user_id, self.guild_id, self.get_txt())
 
     @discord.ui.button(emoji=EMOJI_LUCKY_ARROW, style=discord.ButtonStyle.secondary, label="Lucky Arrow", row=1)
     async def lucky_arrow_sub_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -4368,6 +4387,8 @@ async def slash_explode(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     if not await ensure_user_registered(interaction):
         return
+    if not await check_commands_channel(interaction):
+        return
     await explode_logic(interaction.user, interaction.guild, interaction.followup.send)
 
 async def explode_logic(user, guild, send_func):
@@ -4477,6 +4498,8 @@ async def troll_cmd(ctx, member: discord.Member, *, new_funny_name: str):
 async def slash_troll_cmd(interaction: discord.Interaction, member: discord.Member, new_funny_name: str):
     await interaction.response.defer(ephemeral=True)
     if not await ensure_user_registered(interaction):
+        return
+    if not await check_commands_channel(interaction):
         return
     await perform_joker_troll(interaction.user, member, new_funny_name.strip(), interaction.followup.send)
 
