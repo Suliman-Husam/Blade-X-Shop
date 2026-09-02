@@ -1030,7 +1030,7 @@ def clear_user_ephemeral(user_id):
 # ==========================================
 async def build_inventory_message(user_id, guild_id=None, lang="en"):
     async with _db_pool.acquire() as conn:
-        row = await conn.fetchrow("""
+        row = await conn.fetchrow(""" 
             SELECT flashbang_count, shield_count, espresso_count, ticket_count, ghost_count,
                    kamikaze_uses, lucky_arrow_count, time_freeze_count, advanced_shield_count, espresso_pro_count
             FROM users WHERE user_id = $1
@@ -1248,7 +1248,7 @@ async def get_expiring_warnings(user_id):
 
 async def build_advanced_inventory(user_id, guild_id=None, lang="en"):
     async with _db_pool.acquire() as conn:
-        row = await conn.fetchrow("""
+        row = await conn.fetchrow(""" 
             SELECT flashbang_count, shield_count, espresso_count, ticket_count, ghost_count,
                    kamikaze_uses, lucky_arrow_count, time_freeze_count, advanced_shield_count,
                    espresso_pro_count, balance
@@ -1430,7 +1430,7 @@ async def use_espresso_logic(interaction: discord.Interaction, user_id: int, gui
                 await conn.execute("UPDATE users SET espresso_pro_count = espresso_pro_count - 1 WHERE user_id = $1", user_id)
                 expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
                 effect_type = "espresso_pro"
-            await conn.execute("""
+            await conn.execute(""" 
                 INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
@@ -1692,7 +1692,7 @@ async def apply_time_freeze(interaction: discord.Interaction, target: discord.Me
                 return
             await conn.execute("UPDATE users SET time_freeze_count = time_freeze_count - 1 WHERE user_id = $1", user.id)
             expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
-            await conn.execute("""
+            await conn.execute(""" 
                 INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                 VALUES ($1, $2, 'frozen', $3)
                 ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
@@ -1747,7 +1747,7 @@ async def text_freeze(ctx, target: discord.Member):
                 return
             await conn.execute("UPDATE users SET time_freeze_count = time_freeze_count - 1 WHERE user_id = $1", user.id)
             expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
-            await conn.execute("""
+            await conn.execute(""" 
                 INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                 VALUES ($1, $2, 'frozen', $3)
                 ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
@@ -2365,7 +2365,7 @@ class FlashbangModal(discord.ui.Modal):
                         pass
                     return
                 expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=2)
-                await conn.execute("""
+                await conn.execute(""" 
                     INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                     VALUES ($1, $2, 'flashbang', $3)
                     ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
@@ -2841,7 +2841,7 @@ async def record_daily_purchase(user_id, item_type, quantity=1):
     try:
         async with _db_pool.acquire() as conn:
             today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-            await conn.execute("""
+            await conn.execute(""" 
                 INSERT INTO user_daily_limits (user_id, item_type, purchased_today, last_purchase_date)
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (user_id, item_type) DO UPDATE SET
@@ -2964,7 +2964,7 @@ async def process_shop_purchase_execute(interaction, item, quantity, lang_txt):
             msg = None
             if item == "smuggle_role":
                 expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=45)
-                await conn.execute("""
+                await conn.execute(""" 
                     INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
                     VALUES ($1, $2, 'smuggler', $3)
                     ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
@@ -3428,7 +3428,7 @@ class ControlPanelView(discord.ui.View):
             task_id = random.randint(1, 20)
             required, reward_type, reward_value = generate_task_requirements(task_id)
             async with _db_pool.acquire() as conn:
-                await conn.execute("""
+                await conn.execute(""" 
                     INSERT INTO daily_tasks (user_id, task_id, progress, required, reward_type, reward_value, assigned_date, completed, rewarded)
                     VALUES ($1, $2, 0, $3, $4, $5, $6, FALSE, FALSE)
                     ON CONFLICT (user_id) DO UPDATE SET
@@ -3614,7 +3614,7 @@ async def update_daily_task_progress(user_id, task_type, increment=1):
             }
             if task_id not in task_type_map.get(task_type, []):
                 return False
-            await conn.execute("""
+            await conn.execute(""" 
                 UPDATE daily_tasks
                 SET progress = LEAST(progress + $1, required)
                 WHERE user_id = $2 AND assigned_date = $3 AND completed = FALSE AND rewarded = FALSE
@@ -3633,7 +3633,7 @@ async def complete_daily_task(user_id):
     try:
         today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
         async with _db_pool.acquire() as conn:
-            result = await conn.execute("""
+            result = await conn.execute(""" 
                 UPDATE daily_tasks
                 SET rewarded = TRUE
                 WHERE user_id = $1 AND assigned_date = $2 AND completed = TRUE AND rewarded = FALSE
@@ -3951,7 +3951,7 @@ async def check_cooldown(user_id, action, seconds):
                 if row and row['expire_time'] > now:
                     return False
                 expire = now + seconds
-                await conn.execute("""
+                await conn.execute(""" 
                     INSERT INTO cooldowns (user_id, action, expire_time)
                     VALUES ($1, $2, $3)
                     ON CONFLICT (user_id, action) DO UPDATE SET expire_time = EXCLUDED.expire_time
@@ -3969,7 +3969,7 @@ async def check_cooldown_db(conn, user_id, action, seconds):
         if row and row['expire_time'] > now:
             return False
         expire = now + seconds
-        await conn.execute("""
+        await conn.execute(""" 
             INSERT INTO cooldowns (user_id, action, expire_time)
             VALUES ($1, $2, $3)
             ON CONFLICT (user_id, action) DO UPDATE SET expire_time = EXCLUDED.expire_time
@@ -4130,7 +4130,7 @@ async def on_voice_state_update(member, before, after):
     async with _db_pool.acquire() as conn:
         if after.channel and not before.channel:
             now = datetime.now(timezone.utc).timestamp()
-            await conn.execute("""
+            await conn.execute(""" 
                 INSERT INTO voice_tracking (user_id, guild_id, channel_id, join_timestamp, last_reward_timestamp)
                 VALUES ($1, $2, $3, $4, $4)
                 ON CONFLICT (user_id) DO UPDATE SET
@@ -4463,7 +4463,7 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
         expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=4)
         try:
             await member.edit(nick=troll_nick, reason="Trolled by The Joker!")
-            await conn.execute("""
+            await conn.execute(""" 
                 INSERT INTO joker_targets (user_id, guild_id, trolled_name, expire_time)
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (user_id) DO UPDATE SET guild_id = EXCLUDED.guild_id, trolled_name = EXCLUDED.trolled_name, expire_time = EXCLUDED.expire_time
