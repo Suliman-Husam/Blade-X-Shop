@@ -1340,56 +1340,13 @@ class InventoryActionView(discord.ui.View):
                 return
             espresso_count, espresso_pro_count = row['espresso_count'], row['espresso_pro_count']
         if espresso_count > 0 and espresso_pro_count == 0:
-            await self._use_espresso(interaction, "espresso")
+            await use_espresso_logic(interaction, self.user_id, self.guild_id, "espresso", self.get_txt())
         elif espresso_pro_count > 0 and espresso_count == 0:
-            await self._use_espresso(interaction, "espresso_pro")
+            await use_espresso_logic(interaction, self.user_id, self.guild_id, "espresso_pro", self.get_txt())
         else:
             view = EspressoChoiceView(self.user_id, self.guild_id, self.lang)
             embed = discord.Embed(title="☕ اختيار الإسبريسو / Espresso Choice", description=self.get_txt()["espresso_choice_prompt"], color=COLOR_BROWN)
             await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-
-    async def _use_espresso(self, interaction: discord.Interaction, espresso_type: str):
-        await interaction.response.defer(ephemeral=True)
-        lang_txt = self.get_txt()
-        async with db_lock:
-            async with _db_pool.acquire() as conn:
-                if espresso_type == "espresso":
-                    row = await conn.fetchrow("SELECT espresso_count FROM users WHERE user_id = $1", self.user_id)
-                    if not row or row['espresso_count'] <= 0:
-                        await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
-                        return
-                    await conn.execute("UPDATE users SET espresso_count = espresso_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
-                    effect_type = "espresso"
-                else:
-                    row = await conn.fetchrow("SELECT espresso_pro_count FROM users WHERE user_id = $1", self.user_id)
-                    if not row or row['espresso_pro_count'] <= 0:
-                        await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
-                        return
-                    await conn.execute("UPDATE users SET espresso_pro_count = espresso_pro_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
-                    effect_type = "espresso_pro"
-                await conn.execute("""
-                    INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-                """, self.user_id, self.guild_id, effect_type, expire_dt)
-        try:
-            guild = interaction.guild or BOT.get_guild(self.guild_id)
-            if guild:
-                role = discord.utils.get(guild.roles, name="Active Barista")
-                if not role:
-                    role = await guild.create_role(name="Active Barista", color=COLOR_BROWN)
-                member = guild.get_member(self.user_id)
-                if member:
-                    await member.add_roles(role)
-        except:
-            pass
-        await async_log_action(self.user_id, "USE_ESPRESSO", f"Used {espresso_type}")
-        if espresso_type == "espresso":
-            await interaction.followup.send(lang_txt["espresso_active"], ephemeral=True)
-        else:
-            await interaction.followup.send(lang_txt["espresso_pro_active"], ephemeral=True)
 
     @discord.ui.button(emoji=EMOJI_LOTTERY, style=discord.ButtonStyle.primary, label="Ticket")
     async def ticket_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1443,47 +1400,50 @@ class EspressoChoiceView(discord.ui.View):
             return
         selected = select.values[0]
         await interaction.response.defer(ephemeral=True)
-        lang_txt = self.txt
-        async with db_lock:
-            async with _db_pool.acquire() as conn:
-                if selected == "espresso":
-                    row = await conn.fetchrow("SELECT espresso_count FROM users WHERE user_id = $1", self.user_id)
-                    if not row or row['espresso_count'] <= 0:
-                        await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
-                        return
-                    await conn.execute("UPDATE users SET espresso_count = espresso_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
-                    effect_type = "espresso"
-                else:
-                    row = await conn.fetchrow("SELECT espresso_pro_count FROM users WHERE user_id = $1", self.user_id)
-                    if not row or row['espresso_pro_count'] <= 0:
-                        await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
-                        return
-                    await conn.execute("UPDATE users SET espresso_pro_count = espresso_pro_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
-                    effect_type = "espresso_pro"
-                await conn.execute("""
-                    INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-                """, self.user_id, self.guild_id, effect_type, expire_dt)
-        try:
-            guild = interaction.guild or BOT.get_guild(self.guild_id)
-            if guild:
-                role = discord.utils.get(guild.roles, name="Active Barista")
-                if not role:
-                    role = await guild.create_role(name="Active Barista", color=COLOR_BROWN)
-                member = guild.get_member(self.user_id)
-                if member:
-                    await member.add_roles(role)
-        except:
-            pass
-        await async_log_action(self.user_id, "USE_ESPRESSO", f"Used {selected}")
-        if selected == "espresso":
-            await interaction.followup.send(lang_txt["espresso_active"], ephemeral=True)
-        else:
-            await interaction.followup.send(lang_txt["espresso_pro_active"], ephemeral=True)
+        await use_espresso_logic(interaction, self.user_id, self.guild_id, selected, self.txt)
         self.stop()
+
+# ---- Espresso shared logic ----
+async def use_espresso_logic(interaction: discord.Interaction, user_id: int, guild_id: int, espresso_type: str, lang_txt: dict):
+    async with db_lock:
+        async with _db_pool.acquire() as conn:
+            if espresso_type == "espresso":
+                row = await conn.fetchrow("SELECT espresso_count FROM users WHERE user_id = $1", user_id)
+                if not row or row['espresso_count'] <= 0:
+                    await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
+                    return
+                await conn.execute("UPDATE users SET espresso_count = espresso_count - 1 WHERE user_id = $1", user_id)
+                expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
+                effect_type = "espresso"
+            else:
+                row = await conn.fetchrow("SELECT espresso_pro_count FROM users WHERE user_id = $1", user_id)
+                if not row or row['espresso_pro_count'] <= 0:
+                    await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
+                    return
+                await conn.execute("UPDATE users SET espresso_pro_count = espresso_pro_count - 1 WHERE user_id = $1", user_id)
+                expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
+                effect_type = "espresso_pro"
+            await conn.execute("""
+                INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
+            """, user_id, guild_id, effect_type, expire_dt)
+    try:
+        guild = interaction.guild or BOT.get_guild(guild_id)
+        if guild:
+            role = discord.utils.get(guild.roles, name="Active Barista")
+            if not role:
+                role = await guild.create_role(name="Active Barista", color=COLOR_BROWN)
+            member = guild.get_member(user_id)
+            if member:
+                await member.add_roles(role)
+    except:
+        pass
+    await async_log_action(user_id, "USE_ESPRESSO", f"Used {espresso_type}")
+    if espresso_type == "espresso":
+        await interaction.followup.send(lang_txt["espresso_active"], ephemeral=True)
+    else:
+        await interaction.followup.send(lang_txt["espresso_pro_active"], ephemeral=True)
 
 async def use_ticket_logic(interaction):
     if not await ensure_user_registered(interaction):
@@ -3750,56 +3710,13 @@ class ItemsSubMenuView(discord.ui.View):
                 return
             espresso_count, espresso_pro_count = row['espresso_count'], row['espresso_pro_count']
         if espresso_count > 0 and espresso_pro_count == 0:
-            await self._use_espresso(interaction, "espresso")
+            await use_espresso_logic(interaction, self.user_id, self.guild_id, "espresso", self.get_txt())
         elif espresso_pro_count > 0 and espresso_count == 0:
-            await self._use_espresso(interaction, "espresso_pro")
+            await use_espresso_logic(interaction, self.user_id, self.guild_id, "espresso_pro", self.get_txt())
         else:
             view = EspressoChoiceView(self.user_id, self.guild_id, self.lang)
             embed = discord.Embed(title="☕ اختيار الإسبريسو / Espresso Choice", description=self.get_txt()["espresso_choice_prompt"], color=COLOR_BROWN)
             await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-
-    async def _use_espresso(self, interaction: discord.Interaction, espresso_type: str):
-        await interaction.response.defer(ephemeral=True)
-        lang_txt = self.get_txt()
-        async with db_lock:
-            async with _db_pool.acquire() as conn:
-                if espresso_type == "espresso":
-                    row = await conn.fetchrow("SELECT espresso_count FROM users WHERE user_id = $1", self.user_id)
-                    if not row or row['espresso_count'] <= 0:
-                        await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
-                        return
-                    await conn.execute("UPDATE users SET espresso_count = espresso_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
-                    effect_type = "espresso"
-                else:
-                    row = await conn.fetchrow("SELECT espresso_pro_count FROM users WHERE user_id = $1", self.user_id)
-                    if not row or row['espresso_pro_count'] <= 0:
-                        await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
-                        return
-                    await conn.execute("UPDATE users SET espresso_pro_count = espresso_pro_count - 1 WHERE user_id = $1", self.user_id)
-                    expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=20)
-                    effect_type = "espresso_pro"
-                await conn.execute("""
-                    INSERT INTO active_effects (user_id, guild_id, effect_type, expire_time)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (user_id, effect_type) DO UPDATE SET expire_time = EXCLUDED.expire_time
-                """, self.user_id, self.guild_id, effect_type, expire_dt)
-        await async_log_action(self.user_id, "USE_ESPRESSO", f"Used {espresso_type} from sub-menu")
-        try:
-            guild = interaction.guild or BOT.get_guild(self.guild_id)
-            if guild:
-                role = discord.utils.get(guild.roles, name="Active Barista")
-                if not role:
-                    role = await guild.create_role(name="Active Barista", color=COLOR_BROWN)
-                member = guild.get_member(self.user_id)
-                if member:
-                    await member.add_roles(role)
-        except:
-            pass
-        if espresso_type == "espresso":
-            await interaction.followup.send(lang_txt["espresso_active"], ephemeral=True)
-        else:
-            await interaction.followup.send(lang_txt["espresso_pro_active"], ephemeral=True)
 
     @discord.ui.button(emoji=EMOJI_LUCKY_ARROW, style=discord.ButtonStyle.secondary, label="Lucky Arrow", row=1)
     async def lucky_arrow_sub_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
