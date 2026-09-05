@@ -357,6 +357,7 @@ async def init_db():
             ('media_reward', None, 50),
             ('image_reward', None, 50),
             ('video_reward', None, 80),
+            ('commands_channel', None, 0),  # NEW: channel ID for allowed slash commands
         ]
         for key, v_str, v_int in default_config:
             if v_str is not None:
@@ -1399,17 +1400,28 @@ async def handle_espresso_use(interaction: discord.Interaction, user_id: int, gu
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT espresso_count, espresso_pro_count FROM users WHERE user_id = $1", user_id)
         if not row or (row['espresso_count'] == 0 and row['espresso_pro_count'] == 0):
-            await interaction.response.send_message(lang_txt["no_item"], ephemeral=True)
+            # Use followup because interaction might already be deferred
+            if not interaction.response.is_done():
+                await interaction.response.send_message(lang_txt["no_item"], ephemeral=True)
+            else:
+                await interaction.followup.send(lang_txt["no_item"], ephemeral=True)
             return
         espresso_count, espresso_pro_count = row['espresso_count'], row['espresso_pro_count']
     if espresso_count > 0 and espresso_pro_count == 0:
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         await use_espresso_logic(interaction, user_id, guild_id, "espresso", lang_txt)
     elif espresso_pro_count > 0 and espresso_count == 0:
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         await use_espresso_logic(interaction, user_id, guild_id, "espresso_pro", lang_txt)
     else:
-        view = EspressoChoiceView(user_id, guild_id, lang_txt.get('lang', 'en'))  # we need to pass lang code; we'll get from interaction
+        view = EspressoChoiceView(user_id, guild_id, lang_txt.get('lang', 'en'))
         embed = discord.Embed(title="☕ اختيار الإسبريسو / Espresso Choice", description=lang_txt["espresso_choice_prompt"], color=COLOR_BROWN)
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
 async def use_espresso_logic(interaction: discord.Interaction, user_id: int, guild_id: int, espresso_type: str, lang_txt: dict):
     async with db_lock:
@@ -1469,7 +1481,11 @@ async def check_commands_channel(interaction: discord.Interaction) -> bool:
     # Not allowed: send ephemeral error
     lang = await get_lang(interaction.guild_id)
     txt = LOCALIZATION[lang]
-    await interaction.response.send_message(txt["commands_channel_restricted"], ephemeral=True)
+    # If interaction hasn't been responded yet, use response; else followup
+    if not interaction.response.is_done():
+        await interaction.response.send_message(txt["commands_channel_restricted"], ephemeral=True)
+    else:
+        await interaction.followup.send(txt["commands_channel_restricted"], ephemeral=True)
     return False
 
 async def use_ticket_logic(interaction):
@@ -3927,6 +3943,22 @@ class TimeFreezeTargetModal(discord.ui.Modal):
         await apply_time_freeze(interaction, target_member)
 
 # ==========================================
+# Invite Tracking System
+# ==========================================
+
+invite_cache = {}  # guild_id -> {invite_code: uses}
+
+async def update_invite_cache(guild: discord.Guild):
+    """Fetch all invites for a guild and store their uses."""
+    try:
+        invites = await guild.invites()
+        invite_cache[guild.id] = {inv.code: inv.uses for inv in invites}
+    except discord.Forbidden:
+        invite_cache[guild.id] = {}
+    except Exception as e:
+        print(f"[Invite] Failed to update cache for guild {guild.id}: {e}")
+
+# ==========================================
 # 5. Voice & Economy Engines
 # ==========================================
 
@@ -4122,8 +4154,46 @@ async def on_reaction_add(reaction, user):
 
 @BOT.event
 async def on_member_join(member):
-    # No invite bonus; always 1000 BLZ
-    await async_update_balance(member.id, 1000, "welcome bonus")
+    # Invite tracking
+    guild = member.guild
+    inviter = None
+    used_invite = None
+
+    # Update the invite cache
+    await update_invite_cache(guild)
+
+    # Get the current invites and compare with cache to find which invite was used
+    try:
+        current_invites = await guild.invites()
+        current_invites_dict = {inv.code: inv.uses for inv in current_invites}
+
+        old_invites = invite_cache.get(guild.id, {})
+        for code, uses in current_invites_dict.items():
+            old_uses = old_invites.get(code, 0)
+            if uses > old_uses:
+                # This invite was used
+                used_invite = code
+                # Find the inviter
+                for inv in current_invites:
+                    if inv.code == code:
+                        inviter = inv.inviter
+                        break
+                break
+    except Exception as e:
+        print(f"[Invite] Error tracking invite for member {member.id}: {e}")
+
+    # Update the cache after processing
+    await update_invite_cache(guild)
+
+    if inviter and used_invite:
+        # Invite used: give bonus to inviter and new member
+        await async_update_balance(member.id, 1200, "invite reward")
+        await async_update_balance(inviter.id, 1000, "inviter reward")
+        await async_log_action(member.id, "JOIN_INVITE", f"Joined via invite from {inviter.name}")
+        await async_log_action(inviter.id, "INVITER_REWARD", f"Rewarded for inviting {member.name}")
+    else:
+        # No invite used: give default balance
+        await async_update_balance(member.id, 1000, "welcome bonus")
 
 @BOT.event
 async def on_voice_state_update(member, before, after):
@@ -4529,6 +4599,67 @@ async def is_admin_interaction(interaction: discord.Interaction) -> bool:
         return False
     return True
 
+# ---- Slash command to set commands channel ----
+@BOT.tree.command(name="commands-channel", description="تعيين القناة المخصصة لأوامر السلاكش (Admin only)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(channel="القناة التي سيُسمح فيها باستخدام الأوامر التفاعلية")
+async def slash_commands_channel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not await is_admin_interaction(interaction):
+        return
+    await set_commands_channel(channel.id)
+    await interaction.response.send_message(f"✅ تم تعيين قناة الأوامر إلى {channel.mention}!", ephemeral=True)
+    await async_log_action(interaction.user.id, "COMMANDS_CHANNEL_SET", f"Set commands channel to {channel.id}")
+
+# ---- Slash commands for shortcut actions (using existing modals/logic) ----
+@BOT.tree.command(name="trade", description="فتح طلب تداول مع عضو آخر")
+async def slash_trade(interaction: discord.Interaction):
+    if not await ensure_user_registered(interaction):
+        return
+    if not await check_commands_channel(interaction):
+        return
+    lang = await get_lang(interaction.guild_id)
+    lang_txt = LOCALIZATION[lang]
+    await interaction.response.send_modal(TradeModal(lang_txt))
+
+@BOT.tree.command(name="flash", description="استخدام فلاش على عضو")
+async def slash_flash(interaction: discord.Interaction):
+    if not await ensure_user_registered(interaction):
+        return
+    if not await check_commands_channel(interaction):
+        return
+    lang = await get_lang(interaction.guild_id)
+    lang_txt = LOCALIZATION[lang]
+    await interaction.response.send_modal(FlashbangModal(lang_txt))
+
+@BOT.tree.command(name="ghost", description="إرسال رسالة مجهولة (شبح)")
+async def slash_ghost(interaction: discord.Interaction):
+    if not await ensure_user_registered(interaction):
+        return
+    if not await check_commands_channel(interaction):
+        return
+    await interaction.response.send_modal(GhostModal())
+
+@BOT.tree.command(name="espresso", description="استخدام إسبريسو (عادي أو برو)")
+async def slash_espresso(interaction: discord.Interaction):
+    if not await ensure_user_registered(interaction):
+        return
+    if not await check_commands_channel(interaction):
+        return
+    # Defer first because handler may need to respond later
+    await interaction.response.defer(ephemeral=True)
+    lang = await get_lang(interaction.guild_id)
+    lang_txt = LOCALIZATION[lang]
+    await handle_espresso_use(interaction, interaction.user.id, interaction.guild_id, lang_txt)
+
+@BOT.tree.command(name="blz-transfer", description="تحويل عملات BLZ إلى عضو آخر")
+async def slash_blz_transfer(interaction: discord.Interaction):
+    if not await ensure_user_registered(interaction):
+        return
+    if not await check_commands_channel(interaction):
+        return
+    await interaction.response.send_modal(TransferCoinsModal())
+
+# ---- Existing admin commands ----
 @BOT.tree.command(name="edit-panel", description="تغيير نص لوحة التحكم (Admin only)")
 @app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
@@ -5338,6 +5469,8 @@ async def on_ready():
                     print(f"[Security] Removed move/disconnect from Kamikaze role in {guild.name}")
                 except Exception as e:
                     print(f"[Security] Failed to edit Kamikaze role permissions: {e}")
+        # Initialize invite cache for each guild
+        await update_invite_cache(guild)
     voice_rewards_engine.start()
     check_expired_effects.start()
     check_hub_recovery.start()
@@ -5354,7 +5487,7 @@ async def on_ready():
         print(f"📡 Successfully Synced {len(synced)} Slash Commands.")
     except Exception as e:
         print(f"❌ Failed to sync commands: {e}")
-    print("------ System Engines Active v8.4 (PostgreSQL, Async, Optimized, Smuggler Extended, New Items Menu, Auto-Recovery, Daily Tasks, Admin Commands, Shortcuts) ------")
+    print("------ System Engines Active v8.4 (PostgreSQL, Async, Optimized, Smuggler Extended, New Items Menu, Auto-Recovery, Daily Tasks, Admin Commands, Shortcuts, Invite System, Commands Channel) ------")
 
 # ==========================================
 # END OF FILE
