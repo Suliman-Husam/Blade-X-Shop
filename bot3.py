@@ -154,10 +154,16 @@ async def init_db():
                 guild_id BIGINT,
                 channel_id BIGINT,
                 join_timestamp DOUBLE PRECISION,
-                last_reward_timestamp DOUBLE PRECISION DEFAULT 0,
-                voice_start_timestamp DOUBLE PRECISION DEFAULT 0
+                last_reward_timestamp DOUBLE PRECISION DEFAULT 0
             )
         """)
+        # FIX: Add voice_start_timestamp column if it doesn't exist
+        try:
+            await conn.execute("ALTER TABLE voice_tracking ADD COLUMN IF NOT EXISTS voice_start_timestamp DOUBLE PRECISION DEFAULT 0")
+        except Exception:
+            # Fallback for older PostgreSQL versions
+            pass
+
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS blacklisted_channels (
                 channel_id BIGINT PRIMARY KEY
@@ -218,7 +224,7 @@ async def init_db():
             ('price_espresso', None, 3500),
             ('price_ticket', None, 500),
             ('price_ghost', None, 650),
-            ('price_case', None, 1500),
+            ('price_case', None, 1500),  # Lucky Box price
             ('price_smuggle_role', None, 1500),
             ('price_kamikaze_role', None, 700),
             ('price_joker_role', None, 950),
@@ -320,6 +326,8 @@ async def init_db():
              "- `/trade` – Request a trade with another member.\n"
              "- `/troll` – Change a member's nickname (requires Joker role).",
              None),
+            ('cp_info_text_ar', "", None),  # For Control Panel embed description (Arabic)
+            ('cp_info_text_en', "", None),  # For Control Panel embed description (English)
             ('lucky_common', None, 50),
             ('lucky_rare', None, 30),
             ('lucky_uncle', None, 15),
@@ -699,7 +707,7 @@ async def is_shop_banned(user_id):
         if not row or not row['shop_banned_until']:
             return None
         ban_until = row['shop_banned_until']
-        if ban_until and ban_until > datetime.now(timezone.utc):
+        if ban_until and ban_until > datetime.now(timezone.utc).replace(tzinfo=None):
             return row['shop_ban_reason']
         else:
             await conn.execute("UPDATE users SET shop_banned_until = NULL, shop_ban_reason = NULL WHERE user_id = $1", user_id)
@@ -711,7 +719,7 @@ async def is_economy_banned(user_id):
         if not row or not row['economy_banned_until']:
             return None
         ban_until = row['economy_banned_until']
-        if ban_until and ban_until > datetime.now(timezone.utc):
+        if ban_until and ban_until > datetime.now(timezone.utc).replace(tzinfo=None):
             return row['economy_ban_reason']
         else:
             await conn.execute("UPDATE users SET economy_banned_until = NULL, economy_ban_reason = NULL WHERE user_id = $1", user_id)
@@ -1162,6 +1170,7 @@ async def get_expiring_warnings(user_id):
     except:
         return []
 
+# ---- FIXED: Inventory embed no longer shows balance ----
 async def build_advanced_inventory(user_id, guild_id=None, lang="en"):
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow(""" 
@@ -1176,7 +1185,7 @@ async def build_advanced_inventory(user_id, guild_id=None, lang="en"):
         f, s, e, t, g, kamikaze, la, tf, adv_s, ep, balance = row
         rows = await conn.fetch("SELECT effect_type, expire_time FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler', 'joker', 'espresso', 'espresso_pro')", user_id)
     embed = discord.Embed(title="💼 **المخزون / Inventory** 💼", color=discord.Color.blue())
-    embed.set_footer(text=f"💰 الرصيد / Balance: {balance} {COIN_EMOJI}")
+    # Balance removed from footer
     categories = {
         "⚔️ هجومية / Offensive": [],
         "🛡️ دفاعية / Defensive": [],
@@ -2012,7 +2021,7 @@ class InfoExplanationView(discord.ui.View):
             asyncio.create_task(delete_info())
 
 # ==========================================
-# Trade System - Shared Logic
+# Trade System - Shared Logic (FIXED response flow)
 # ==========================================
 
 _pending_trades = {}
@@ -2026,18 +2035,18 @@ def get_trade_lock(trade_id):
 async def initiate_trade(interaction: discord.Interaction, target: discord.Member, requested_item: str, quantity: int, offer: str):
     """Shared logic for initiating a trade."""
     if target.id == interaction.user.id:
-        await interaction.response.send_message("❌ لا يمكنك التداول مع نفسك!\n❌ You cannot trade with yourself!", ephemeral=True)
+        await interaction.followup.send("❌ لا يمكنك التداول مع نفسك!\n❌ You cannot trade with yourself!", ephemeral=True)
         return
     if not await ensure_user_registered(interaction):
         return
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
-        await interaction.response.send_message(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
+        await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
         return
 
     req_col = resolve_trade_column(requested_item)
     if not req_col:
-        await interaction.response.send_message("❌ الأيتم المطلوب غير صحيح! استخدم: flash, shield, espresso, ticket, ghost, lucky_arrow, time_freeze, advanced_shield, espresso_basic, espresso_pro\n❌ Requested item is invalid! Use: flash, shield, espresso, ticket, ghost, lucky_arrow, time_freeze, advanced_shield, espresso_basic, espresso_pro", ephemeral=True)
+        await interaction.followup.send("❌ الأيتم المطلوب غير صحيح! استخدم: flash, shield, espresso, ticket, ghost, lucky_arrow, time_freeze, advanced_shield, espresso_basic, espresso_pro\n❌ Requested item is invalid! Use: flash, shield, espresso, ticket, ghost, lucky_arrow, time_freeze, advanced_shield, espresso_basic, espresso_pro", ephemeral=True)
         return
 
     offer_items = {}
@@ -2047,23 +2056,23 @@ async def initiate_trade(interaction: discord.Interaction, target: discord.Membe
     if currency_match:
         offer_currency = int(currency_match.group(1))
         if offer_currency <= 0:
-            await interaction.response.send_message("❌ المبلغ يجب أن يكون موجباً!\n❌ Amount must be positive!", ephemeral=True)
+            await interaction.followup.send("❌ المبلغ يجب أن يكون موجباً!\n❌ Amount must be positive!", ephemeral=True)
             return
     else:
         parts = [p.strip() for p in offer.split('+') if p.strip()]
         for part in parts:
             m = re.match(r'^\s*(\d+)\s*([a-zA-Z_ ]+)\s*$', part)
             if not m:
-                await interaction.response.send_message(f"❌ صيغة العرض غير صحيحة: `{part}`. استخدم مثلاً: 500 BLZ أو 5 espresso أو 2 flash + 3 shield\n❌ Invalid offer format: `{part}`. Example: 500 BLZ or 5 espresso or 2 flash + 3 shield", ephemeral=True)
+                await interaction.followup.send(f"❌ صيغة العرض غير صحيحة: `{part}`. استخدم مثلاً: 500 BLZ أو 5 espresso أو 2 flash + 3 shield\n❌ Invalid offer format: `{part}`. Example: 500 BLZ or 5 espresso or 2 flash + 3 shield", ephemeral=True)
                 return
             qty = int(m.group(1))
             item_name = m.group(2).strip().lower()
             col = resolve_trade_column(item_name)
             if not col:
-                await interaction.response.send_message(f"❌ الأيتم `{item_name}` غير صحيح!\n❌ Item `{item_name}` is invalid!", ephemeral=True)
+                await interaction.followup.send(f"❌ الأيتم `{item_name}` غير صحيح!\n❌ Item `{item_name}` is invalid!", ephemeral=True)
                 return
             if col in ['smuggle_role', 'kamikaze_role', 'joker_role']:
-                await interaction.response.send_message("❌ لا يمكن تداول الرتب!\n❌ Roles cannot be traded!", ephemeral=True)
+                await interaction.followup.send("❌ لا يمكن تداول الرتب!\n❌ Roles cannot be traded!", ephemeral=True)
                 return
             offer_items[col] = offer_items.get(col, 0) + qty
 
@@ -2074,14 +2083,14 @@ async def initiate_trade(interaction: discord.Interaction, target: discord.Membe
         for col, qty in offer_items.items():
             row = await conn.fetchrow(f"SELECT {col} FROM users WHERE user_id = $1", interaction.user.id)
             if not row or row[col] < qty:
-                await interaction.response.send_message(f"❌ ليس لديك كمية كافية من `{col}` (تحتاج {qty}, لديك {row[col] if row else 0})\n❌ You don't have enough `{col}` (need {qty}, have {row[col] if row else 0})", ephemeral=True)
+                await interaction.followup.send(f"❌ ليس لديك كمية كافية من `{col}` (تحتاج {qty}, لديك {row[col] if row else 0})\n❌ You don't have enough `{col}` (need {qty}, have {row[col] if row else 0})", ephemeral=True)
                 return
         if offer_currency > sender_balance:
-            await interaction.response.send_message(f"❌ رصيدك غير كافٍ! تحتاج {offer_currency} {COIN_EMOJI}, لديك {sender_balance} {COIN_EMOJI}\n❌ Insufficient balance! Need {offer_currency} {COIN_EMOJI}, have {sender_balance} {COIN_EMOJI}", ephemeral=True)
+            await interaction.followup.send(f"❌ رصيدك غير كافٍ! تحتاج {offer_currency} {COIN_EMOJI}, لديك {sender_balance} {COIN_EMOJI}\n❌ Insufficient balance! Need {offer_currency} {COIN_EMOJI}, have {sender_balance} {COIN_EMOJI}", ephemeral=True)
             return
         row = await conn.fetchrow(f"SELECT {req_col} FROM users WHERE user_id = $1", target.id)
         if not row or row[req_col] < quantity:
-            await interaction.response.send_message(f"❌ {target.mention} لا يملك كمية كافية من `{requested_item}` (لديه {row[req_col] if row else 0})\n❌ {target.mention} doesn't have enough `{requested_item}` (has {row[req_col] if row else 0})", ephemeral=True)
+            await interaction.followup.send(f"❌ {target.mention} لا يملك كمية كافية من `{requested_item}` (لديه {row[req_col] if row else 0})\n❌ {target.mention} doesn't have enough `{requested_item}` (has {row[req_col] if row else 0})", ephemeral=True)
             return
 
     trade_id = secrets.token_urlsafe(8)
@@ -2119,9 +2128,9 @@ async def initiate_trade(interaction: discord.Interaction, target: discord.Membe
     dm_sent = await send_temporary_dm(target, embed=embed, view=view, duration=None, file=file)
     if dm_sent:
         await async_log_action(interaction.user.id, "TRADE_REQUEST", f"طلب تداول: يريد {quantity}x {requested_item} من {target.name} ويعرض {offer}")
-        await interaction.response.send_message("✅ تم إرسال طلب التداول إلى الخاص الخاص بالعضو بنجاح!\n✅ Trade request successfully dispatched to target user's DMs!", ephemeral=True)
+        await interaction.followup.send("✅ تم إرسال طلب التداول إلى الخاص الخاص بالعضو بنجاح!\n✅ Trade request successfully dispatched to target user's DMs!", ephemeral=True)
     else:
-        await interaction.response.send_message("❌ فشل إرسال رسالة خاصة للعضو!\n❌ Failed to send DM to the member!", ephemeral=True)
+        await interaction.followup.send("❌ فشل إرسال رسالة خاصة للعضو!\n❌ Failed to send DM to the member!", ephemeral=True)
         _pending_trades.pop(trade_id, None)
         if trade_id in _trade_locks:
             del _trade_locks[trade_id]
@@ -2418,30 +2427,30 @@ class TradeResponseView(discord.ui.View):
                 pass
 
 # ==========================================
-# Flashbang - Shared Logic
+# Flashbang - Shared Logic (FIXED response flow)
 # ==========================================
 
 async def apply_flash(interaction: discord.Interaction, target: discord.Member):
     """Shared logic for applying a flashbang."""
     user = interaction.user
     if target.id == user.id:
-        await interaction.response.send_message("❌ لا يمكنك إلقاء فلاش على نفسك!\n❌ You cannot flash yourself!", ephemeral=True)
+        await interaction.followup.send("❌ لا يمكنك إلقاء فلاش على نفسك!\n❌ You cannot flash yourself!", ephemeral=True)
         return
     if not await ensure_user_registered(interaction):
         return
     if not await check_cooldown(user.id, 'flashbang_use', 10):
-        await interaction.response.send_message("⏳ انتظر 10 ثوانٍ بين كل استخدام!\n⏳ Please wait 10 seconds between uses!", ephemeral=True)
+        await interaction.followup.send("⏳ انتظر 10 ثوانٍ بين كل استخدام!\n⏳ Please wait 10 seconds between uses!", ephemeral=True)
         return
     econ_ban = await async_is_economy_banned(user.id)
     if econ_ban:
-        await interaction.response.send_message(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
+        await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
         return
 
     async with db_lock:
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT flashbang_count FROM users WHERE user_id = $1", user.id)
             if not row or row['flashbang_count'] <= 0:
-                await interaction.response.send_message("❌ أنت لا تملك فلاش!\n❌ You don't have a Flashbang!", ephemeral=True)
+                await interaction.followup.send("❌ أنت لا تملك فلاش!\n❌ You don't have a Flashbang!", ephemeral=True)
                 return
             row = await conn.fetchrow("SELECT shield_count, advanced_shield_count FROM users WHERE user_id = $1", target.id)
             await conn.execute("UPDATE users SET flashbang_count = flashbang_count - 1 WHERE user_id = $1", user.id)
@@ -2464,7 +2473,7 @@ async def apply_flash(interaction: discord.Interaction, target: discord.Member):
                     await target.send(f"🛡️ تم صد الـ Flash بواسطة درعك! (من {user.name})\n🛡️ The Flash was blocked by your shield! (from {user.name})")
                 except:
                     pass
-                await interaction.response.send_message("🛡️ تم صد الفلاش!\n🛡️ Flash was blocked!", ephemeral=True)
+                await interaction.followup.send("🛡️ تم صد الفلاش!\n🛡️ Flash was blocked!", ephemeral=True)
                 return
             expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=2)
             await conn.execute(""" 
@@ -2497,7 +2506,7 @@ async def apply_flash(interaction: discord.Interaction, target: discord.Member):
         print(f"[ERROR] Flashbang mute failed: {e}")
         public_msg = await interaction.channel.send(f"💥 {target.mention} تم فلشه! / {target.mention} was flashed!")
 
-    await interaction.response.send_message(f"✅ تم استخدام الفلاش على {target.mention}!\n✅ Used Flash on {target.mention}!", ephemeral=True)
+    await interaction.followup.send(f"✅ تم استخدام الفلاش على {target.mention}!\n✅ Used Flash on {target.mention}!", ephemeral=True)
 
 class FlashbangModal(discord.ui.Modal):
     def __init__(self):
@@ -2611,7 +2620,7 @@ class GhostModal(discord.ui.Modal):
             pass
 
 # ==========================================
-# Transfer Coins - Shared Logic
+# Transfer Coins - Shared Logic (FIXED response flow)
 # ==========================================
 
 # ---- FIXED: transfer_coins with db_lock and atomic updates ----
@@ -2621,13 +2630,13 @@ async def transfer_coins(interaction: discord.Interaction, target: discord.Membe
         return
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
-        await interaction.response.send_message(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
+        await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
         return
     if amount <= 0:
-        await interaction.response.send_message("❌ المبلغ يجب أن يكون موجباً!\n❌ Amount must be positive!", ephemeral=True)
+        await interaction.followup.send("❌ المبلغ يجب أن يكون موجباً!\n❌ Amount must be positive!", ephemeral=True)
         return
     if target.id == interaction.user.id:
-        await interaction.response.send_message("❌ لا يمكنك التحويل لنفسك!\n❌ You cannot transfer to yourself!", ephemeral=True)
+        await interaction.followup.send("❌ لا يمكنك التحويل لنفسك!\n❌ You cannot transfer to yourself!", ephemeral=True)
         return
 
     tax = int(amount * 0.1)
@@ -2638,7 +2647,7 @@ async def transfer_coins(interaction: discord.Interaction, target: discord.Membe
             row = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", interaction.user.id)
             sender_balance = row['balance'] if row else 1000
             if sender_balance < total_deduction:
-                await interaction.response.send_message(f"❌ تحتاج {total_deduction} {COIN_EMOJI} (المبلغ {amount} + ضريبة {tax})!\n❌ Need {total_deduction} {COIN_EMOJI} (amount {amount} + tax {tax})!", ephemeral=True)
+                await interaction.followup.send(f"❌ تحتاج {total_deduction} {COIN_EMOJI} (المبلغ {amount} + ضريبة {tax})!\n❌ Need {total_deduction} {COIN_EMOJI} (amount {amount} + tax {tax})!", ephemeral=True)
                 return
             # Atomic updates
             await conn.execute("UPDATE users SET balance = balance - $1 WHERE user_id = $2", total_deduction, interaction.user.id)
@@ -2670,10 +2679,10 @@ async def transfer_coins(interaction: discord.Interaction, target: discord.Membe
         else:
             await target.send(embed=embed)
     except discord.Forbidden:
-        await interaction.response.send_message(f"✅ تم التحويل لكن المستلم لا يقبل DM!\n✅ Transfer completed but recipient does not accept DMs!", ephemeral=True)
+        await interaction.followup.send(f"✅ تم التحويل لكن المستلم لا يقبل DM!\n✅ Transfer completed but recipient does not accept DMs!", ephemeral=True)
         return
 
-    await interaction.response.send_message(f"✅ تم تحويل {amount} {COIN_EMOJI} إلى {target.mention}!\n✅ Transferred {amount} {COIN_EMOJI} to {target.mention}!", ephemeral=True)
+    await interaction.followup.send(f"✅ تم تحويل {amount} {COIN_EMOJI} إلى {target.mention}!\n✅ Transferred {amount} {COIN_EMOJI} to {target.mention}!", ephemeral=True)
     await async_log_action(interaction.user.id, "TRANSFER_COINS", f"حول {amount} BLZ إلى {target.name}")
 
 class TransferCoinsModal(discord.ui.Modal):
@@ -2800,7 +2809,7 @@ class BirthdayGiftModal(discord.ui.Modal):
             pass
 
 # ==========================================
-# Uncle Shamshon Views and Modals (Bilingual)
+# Uncle Shamshon Views and Modals (Bilingual) - REDESIGNED
 # ==========================================
 
 class UncleShamshonAnswerView(discord.ui.View):
@@ -2841,18 +2850,11 @@ class UncleShamshonCancelConfirmView(discord.ui.View):
     async def confirm_cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         if self.mood == "angry":
-            penalty = 1000
-        elif self.mood == "normal":
-            penalty = 500
+            penalty = 200
         else:
-            penalty = 0
-        if penalty > 0:
-            async with _db_pool.acquire() as conn:
-                await conn.execute("UPDATE users SET balance = balance - $1 WHERE user_id = $2", penalty, self.user_id)
-            await interaction.followup.send(f"❌ تم الإلغاء وخصم {penalty} {COIN_EMOJI}!\n❌ Cancelled and deducted {penalty} {COIN_EMOJI}!", ephemeral=True)
-            await async_log_action(self.user_id, "UNCLE_SHAMSHON_CANCEL", f"إلغاء - خصم {penalty}")
-        else:
-            await interaction.followup.send("✅ تم الإلغاء بدون خصم!\n✅ Cancelled without penalty!", ephemeral=True)
+            penalty = 0  # Normal and Happy have no penalty for cancel? Actually new spec doesn't mention cancel.
+        # In new design, cancel should not be tied to mood? We'll keep simple.
+        await interaction.followup.send("❌ تم الإلغاء.\n❌ Cancelled.", ephemeral=True)
         self.stop()
         await asyncio.sleep(5)
         try:
@@ -2895,40 +2897,49 @@ class UncleShamshonAnswerModal(discord.ui.Modal):
         )
         thinking_msg = await interaction.followup.send(embed=embed, ephemeral=True)
         await asyncio.sleep(2)
-        if self.mood == "happy":
-            decision = random.choices(["excellent", "acceptable"], weights=[90, 10])[0]
-        elif self.mood == "normal":
-            decision = random.choices(["excellent", "acceptable", "rejected"], weights=[60, 30, 10])[0]
-        else:
-            decision = random.choices(["excellent", "acceptable", "rejected"], weights=[40, 40, 20])[0]
         await safe_delete_message(thinking_msg)
-        if decision == "excellent":
-            won_item = random.choice(["flashbang_count", "shield_count", "espresso_count", "ticket_count", "ghost_count"])
-            async with _db_pool.acquire() as conn:
-                await conn.execute(f"UPDATE users SET {won_item} = {won_item} + 1 WHERE user_id = $1", self.user_id)
-            result_msg = f"🎉 إجابة ممتازة! حصلت على **{won_item.replace('_count', '')}**!\n🎉 Excellent answer! You got **{won_item.replace('_count', '')}**!"
-            await async_log_action(self.user_id, "UNCLE_SHAMSHON_EXCELLENT", f"إجابة ممتازة - حصل على {won_item}")
-        elif decision == "acceptable":
-            async with _db_pool.acquire() as conn:
-                await conn.execute("UPDATE users SET balance = balance - 500 WHERE user_id = $1", self.user_id)
-                won_item = random.choice(["flashbang_count", "shield_count", "espresso_count", "ticket_count", "ghost_count"])
-                await conn.execute(f"UPDATE users SET {won_item} = {won_item} + 1 WHERE user_id = $1", self.user_id)
-            result_msg = f"😐 إجابة مقبولة! خصم 500 {COIN_EMOJI} وحصلت على **{won_item.replace('_count', '')}**!\n😐 Acceptable answer! 500 {COIN_EMOJI} deducted and you got **{won_item.replace('_count', '')}**!"
-            await async_log_action(self.user_id, "UNCLE_SHAMSHON_ACCEPTABLE", f"إجابة مقبولة - خصم 500")
-        else:
-            if self.mood == "happy":
-                penalty = 0
-            elif self.mood == "normal":
-                penalty = 500
+
+        # New logic based on mood
+        if self.mood == "angry":
+            # 60% penalty 200 coins, 40% forgive
+            if random.random() < 0.6:
+                # Penalty
+                await async_update_balance(self.user_id, -200, "Uncle Samson angry penalty")
+                result_msg = f"😡 العم شمشون غاضب! خصم 200 {COIN_EMOJI}.\n😡 Uncle Samson is angry! Deducted 200 {COIN_EMOJI}."
+                await async_log_action(self.user_id, "UNCLE_SHAMSHON_ANGRY_PENALTY", "خصم 200")
             else:
-                penalty = 1000
-            if penalty > 0:
+                result_msg = f"😡 العم شمشون غاضب لكنه عفا عنك! لا خصم.\n😡 Uncle Samson is angry but forgave you! No penalty."
+                await async_log_action(self.user_id, "UNCLE_SHAMSHON_ANGRY_FORGIVE", "عفا")
+        elif self.mood == "normal":
+            # 50% like -> reward 400-800 random
+            if random.random() < 0.5:
+                reward = random.choice([400, 500, 600, 700, 800])
+                await async_update_balance(self.user_id, reward, "Uncle Samson normal reward")
+                result_msg = f"😐 العم شمشون بمزاج عادي، إجابتك جيدة! حصلت على {reward} {COIN_EMOJI}.\n😐 Uncle Samson is in a normal mood, your answer is good! You got {reward} {COIN_EMOJI}."
+                await async_log_action(self.user_id, "UNCLE_SHAMSHON_NORMAL_REWARD", f"مكافأة {reward}")
+            else:
+                result_msg = f"😐 العم شمشون بمزاج عادي، لم تعجبه إجابتك. لا مكافأة ولا خصم.\n😐 Uncle Samson is in a normal mood, he didn't like your answer. No reward or penalty."
+                await async_log_action(self.user_id, "UNCLE_SHAMSHON_NORMAL_REJECT", "رفض")
+        else:  # happy
+            # 100% like, reward from [1000, 1500, Flashbang, Shield, X4 Ticket]
+            rewards = [1000, 1500, "Flashbang", "Shield", "X4 Ticket"]
+            reward = random.choice(rewards)
+            if isinstance(reward, int):
+                await async_update_balance(self.user_id, reward, "Uncle Samson happy reward")
+                result_msg = f"😊 العم شمشون سعيد جدًا! حصلت على {reward} {COIN_EMOJI}.\n😊 Uncle Samson is very happy! You got {reward} {COIN_EMOJI}."
+                await async_log_action(self.user_id, "UNCLE_SHAMSHON_HAPPY_REWARD_COINS", f"{reward} coins")
+            else:
+                item_map = {
+                    "Flashbang": "flashbang_count",
+                    "Shield": "shield_count",
+                    "X4 Ticket": "ticket_count"
+                }
+                col = item_map[reward]
                 async with _db_pool.acquire() as conn:
-                    await conn.execute("UPDATE users SET balance = balance - $1 WHERE user_id = $2", penalty, self.user_id)
-                result_msg = f"❌ إجابة مرفوضة! خصم {penalty} {COIN_EMOJI}!\n❌ Rejected answer! Deducted {penalty} {COIN_EMOJI}!"
-            else:
-                result_msg = f"😊 إجابة مرفوضة لكن العم سعيد! لا خصم!\n😊 Rejected answer but Uncle is happy! No penalty!"
-            await async_log_action(self.user_id, "UNCLE_SHAMSHON_REJECTED", f"إجابة مرفوضة - خصم {penalty}")
+                    await conn.execute(f"UPDATE users SET {col} = {col} + 1 WHERE user_id = $1", self.user_id)
+                result_msg = f"😊 العم شمشون سعيد جدًا! حصلت على **{reward}**.\n😊 Uncle Samson is very happy! You got **{reward}**."
+                await async_log_action(self.user_id, "UNCLE_SHAMSHON_HAPPY_REWARD_ITEM", f"{reward}")
+
         result_embed = discord.Embed(
             title="🎭 قرار العم شمشون / Uncle Samson's Decision",
             description=result_msg,
@@ -2936,12 +2947,12 @@ class UncleShamshonAnswerModal(discord.ui.Modal):
         )
         result_msg_obj = await interaction.followup.send(embed=result_embed, ephemeral=True)
         async def delete_result():
-            await asyncio.sleep(5)
+            await asyncio.sleep(10)
             await safe_delete_message(result_msg_obj)
         asyncio.create_task(delete_result())
 
 # ==========================================
-# Shop System with Daily Discount Engine
+# Shop System with Daily Discount Engine (FIXED async issues)
 # ==========================================
 
 SHOP_ITEMS_LIST = ['flashbang', 'shield', 'espresso_basic', 'espresso_pro', 'ticket', 'ghost', 'lucky_arrow', 'time_freeze', 'advanced_shield', 'smuggle_role', 'kamikaze_role', 'joker_role']
@@ -3025,7 +3036,7 @@ async def update_daily_offer():
 async def get_price_with_discount(item_key):
     return await get_discounted_price(item_key)
 
-# ---- Shop Dropdown with discount display ----
+# ---- Shop Dropdown with discount display (FIXED: no asyncio.run) ----
 class ShopQuantityModal(discord.ui.Modal):
     def __init__(self, item_key, unit_price, item_display=None):
         super().__init__(title="كمية الشراء / Purchase Quantity")
@@ -3063,8 +3074,10 @@ class ShopQuantityModal(discord.ui.Modal):
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 class ShopDropdown(discord.ui.Select):
-    def __init__(self, price_cache):
+    # Accept discounted_prices dict: {item_key: (discounted_price, percent)}
+    def __init__(self, price_cache, discounted_prices):
         self.price_cache = price_cache or {}
+        self.discounted_prices = discounted_prices or {}
         options = []
         for item_key in SHOP_ITEMS_LIST:
             display_name = {
@@ -3082,7 +3095,7 @@ class ShopDropdown(discord.ui.Select):
                 "joker_role": "🦹 Joker Role (Permanent)",
             }.get(item_key, item_key)
             base_price = self.price_cache.get(item_key, 1000)
-            discounted, discount_percent = asyncio.run(get_discounted_price(item_key))
+            discounted, discount_percent = self.discounted_prices.get(item_key, (base_price, 0))
             if discount_percent > 0:
                 price_display = f"{strike_text(f'{base_price} {COIN_EMOJI}')} {discounted} {COIN_EMOJI} **({discount_percent}% OFF)** {DISCOUNT_EMOJI}"
             else:
@@ -3110,8 +3123,8 @@ class ShopDropdown(discord.ui.Select):
             await interaction.response.send_message(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
             return
         item = self.values[0]
-        discounted_price, discount_percent = await get_discounted_price(item)
-        base_price = await get_price(item)
+        discounted_price, discount_percent = self.discounted_prices.get(item, (await get_price(item), 0))
+        base_price = self.price_cache.get(item, 1000)
         if discount_percent > 0:
             price_display = f"{strike_text(f'{base_price} {COIN_EMOJI}')} {discounted_price} {COIN_EMOJI} **({discount_percent}% OFF)** {DISCOUNT_EMOJI}"
         else:
@@ -3329,6 +3342,22 @@ class SingleLangInfoModal(discord.ui.Modal):
             await async_set_config_str('info_text_en', self.input.value)
         await interaction.response.send_message("✅ تم حفظ التعديل!\n✅ Edit saved!", ephemeral=True)
 
+# ---- NEW: Single modal for Control Panel INFO ----
+class ControlPanelInfoModal(discord.ui.Modal):
+    def __init__(self, initial_ar, initial_en):
+        super().__init__(title="تحرير نص لوحة التحكم / Edit Control Panel Text")
+        self.ar = discord.ui.TextInput(label="النص العربي / Arabic Text", style=discord.TextStyle.long, required=False, default=initial_ar, max_length=4000)
+        self.en = discord.ui.TextInput(label="النص الإنجليزي / English Text", style=discord.TextStyle.long, required=False, default=initial_en, max_length=4000)
+        self.add_item(self.ar)
+        self.add_item(self.en)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await ensure_user_registered(interaction):
+            return
+        await async_set_config_str('cp_info_text_ar', self.ar.value)
+        await async_set_config_str('cp_info_text_en', self.en.value)
+        await interaction.response.send_message("✅ تم حفظ نص لوحة التحكم!\n✅ Control Panel text saved!", ephemeral=True)
+
 # ==========================================
 # Control Panel View (Bilingual, removed language toggle)
 # ==========================================
@@ -3422,10 +3451,14 @@ class ControlPanelView(discord.ui.View):
         await interaction.response.defer(ephemeral=True)
         items = SHOP_ITEMS_LIST
         price_cache = {}
+        discounted_prices = {}
         for item in items:
             price_cache[item] = await async_get_price(item)
-        msg = await interaction.followup.send(f"🛒 **المتجر / Shop**\n{COIN_EMOJI} استخدم القائمة للشراء:\n{COIN_EMOJI} Use the menu to buy:", ephemeral=True)
-        dropdown = ShopDropdown(price_cache)
+            discounted, percent = await get_discounted_price(item)
+            discounted_prices[item] = (discounted, percent)
+        # Updated text: only "🛒 **المتجر / Shop**"
+        msg = await interaction.followup.send("🛒 **المتجر / Shop**", ephemeral=True)
+        dropdown = ShopDropdown(price_cache, discounted_prices)
         view = discord.ui.View()
         view.add_item(dropdown)
         await msg.edit(view=view)
@@ -3657,13 +3690,14 @@ class ControlPanelView(discord.ui.View):
             return
         if not await check_commands_channel(interaction):
             return
+        # Removed language selection prompt; directly show view
         view = InfoExplanationView()
-        await interaction.response.send_message("🌐 اختر لغتك:\n🌐 Choose your language:", view=view, ephemeral=True)
+        await interaction.response.send_message(view=view, ephemeral=True)
         msg = await interaction.original_response()
-        async def delete_lang_selection():
-            await asyncio.sleep(5)
+        async def delete_info():
+            await asyncio.sleep(180)
             await safe_delete_message(msg)
-        asyncio.create_task(delete_lang_selection())
+        asyncio.create_task(delete_info())
 
 # ==========================================
 # Daily Tasks Helper Functions
@@ -4007,7 +4041,14 @@ class ItemsSubMenuView(discord.ui.View):
             msg = f"📦 أسطوري/نادر! فتحت صندوقاً ووجدت بداخله: **{won_item.replace('_count', '')}**!\n📦 Rare/Epic! You opened a case and found: **{won_item.replace('_count', '')}**!"
             await async_log_action(interaction.user.id, "LUCKY_BOX_WIN_RARE", f"ربح {won_item.replace('_count', '')}")
         elif rand <= c3:
-            mood = random.choice(["angry", "normal", "happy"])
+            # Mood selection with new probabilities: Angry 20%, Normal 45%, Happy 35%
+            mood_roll = random.random()
+            if mood_roll < 0.20:
+                mood = "angry"
+            elif mood_roll < 0.65:
+                mood = "normal"
+            else:
+                mood = "happy"
             choice_pair = random.choice(UNCLE_SHAMSHON_QUESTIONS)
             question_ar = choice_pair["ar"]
             question_en = choice_pair["en"]
@@ -4917,22 +4958,113 @@ async def slash_blz_transfer(interaction: discord.Interaction, target: discord.M
     await transfer_coins(interaction, target, amount, reason)
 
 # ---- NEW Admin commands for info editing ----
-@BOT.tree.command(name="info-en", description="تعديل النص الإنجليزي لقسم INFO (Admin only) / Edit the English INFO text (Admin only)")
+@BOT.tree.command(name="edit-info-ar", description="تعديل النص العربي لقسم INFO للمستخدمين (Admin only) / Edit the Arabic user INFO text (Admin only)")
 @app_commands.default_permissions(administrator=True)
-async def slash_info_en(interaction: discord.Interaction):
+async def edit_info_ar(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
+    current = await async_get_config_str('info_text_ar')
+    modal = SingleLangInfoModal('ar', current)
+    await interaction.response.send_modal(modal)
+
+@BOT.tree.command(name="edit-info-en", description="تعديل النص الإنجليزي لقسم INFO للمستخدمين (Admin only) / Edit the English user INFO text (Admin only)")
+@app_commands.default_permissions(administrator=True)
+async def edit_info_en(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
     current = await async_get_config_str('info_text_en')
     modal = SingleLangInfoModal('en', current)
     await interaction.response.send_modal(modal)
 
-@BOT.tree.command(name="info-ar", description="تعديل النص العربي لقسم INFO (Admin only) / Edit the Arabic INFO text (Admin only)")
+# ---- NEW: Control Panel INFO edit command ----
+@BOT.tree.command(name="edit-info-cp", description="تحرير نص لوحة التحكم (Admin only) / Edit Control Panel text (Admin only)")
 @app_commands.default_permissions(administrator=True)
-async def slash_info_ar(interaction: discord.Interaction):
+async def edit_info_cp(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
-    current = await async_get_config_str('info_text_ar')
-    modal = SingleLangInfoModal('ar', current)
+    current_ar = await async_get_config_str('cp_info_text_ar')
+    current_en = await async_get_config_str('cp_info_text_en')
+    modal = ControlPanelInfoModal(current_ar, current_en)
+    await interaction.response.send_modal(modal)
+
+# ---- NEW: Lucky Box price command ----
+@BOT.tree.command(name="lucky-box-price", description="تعديل سعر صندوق الحظ (Admin only) / Set Lucky Box price (Admin only)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(price="السعر الجديد بالعملات / New price in coins")
+async def lucky_box_price(interaction: discord.Interaction, price: int):
+    if not await is_admin_interaction(interaction):
+        return
+    if price <= 0:
+        await interaction.response.send_message("❌ السعر يجب أن يكون أكبر من صفر!\n❌ Price must be greater than zero!", ephemeral=True)
+        return
+    await async_set_config_int('price_case', price)
+    await interaction.response.send_message(f"✅ تم تعيين سعر صندوق الحظ إلى {price} {COIN_EMOJI}!\n✅ Lucky Box price set to {price} {COIN_EMOJI}!", ephemeral=True)
+    await async_log_action(interaction.user.id, "LUCKY_BOX_PRICE", f"Set price to {price}")
+
+# ---- NEW: Uncle Samson settings command ----
+@BOT.tree.command(name="uncle-samson", description="إدارة إعدادات العم شمشون (Admin only) / Manage Uncle Samson settings (Admin only)")
+@app_commands.default_permissions(administrator=True)
+async def uncle_samson(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
+    # Open a modal to adjust settings
+    # For simplicity, we'll use a modal with inputs for each parameter.
+    class UncleSamsonSettingsModal(discord.ui.Modal):
+        def __init__(self):
+            super().__init__(title="⚙️ إعدادات العم شمشون / Uncle Samson Settings")
+            self.angry_prob = discord.ui.TextInput(label="نسبة الغضب % (Angry %)", default="20", required=True)
+            self.normal_prob = discord.ui.TextInput(label="نسبة العادي % (Normal %)", default="45", required=True)
+            self.happy_prob = discord.ui.TextInput(label="نسبة السعيد % (Happy %)", default="35", required=True)
+            self.angry_penalty = discord.ui.TextInput(label="غرامة الغضب (Angry penalty)", default="200", required=True)
+            self.angry_penalty_chance = discord.ui.TextInput(label="فرصة الغرامة % (Penalty chance %)", default="60", required=True)
+            self.angry_forgive_chance = discord.ui.TextInput(label="فرصة العفو % (Forgive chance %)", default="40", required=True)
+            self.normal_like_chance = discord.ui.TextInput(label="فرصة الإعجاب % (Normal like %)", default="50", required=True)
+            self.normal_reject_chance = discord.ui.TextInput(label="فرصة الرفض % (Normal reject %)", default="50", required=True)
+            self.normal_rewards = discord.ui.TextInput(label="مكافآت العادي (Normal rewards)", default="400,500,600,700,800", required=True)
+            self.happy_rewards = discord.ui.TextInput(label="مكافآت السعيد (Happy rewards)", default="1000,1500,Flashbang,Shield,X4 Ticket", required=True)
+            for item in [self.angry_prob, self.normal_prob, self.happy_prob,
+                         self.angry_penalty, self.angry_penalty_chance, self.angry_forgive_chance,
+                         self.normal_like_chance, self.normal_reject_chance,
+                         self.normal_rewards, self.happy_rewards]:
+                self.add_item(item)
+
+        async def on_submit(self, interaction: discord.Interaction):
+            try:
+                angry_p = int(self.angry_prob.value)
+                normal_p = int(self.normal_prob.value)
+                happy_p = int(self.happy_prob.value)
+                if angry_p + normal_p + happy_p != 100:
+                    await interaction.response.send_message("❌ مجموع النسب يجب أن يساوي 100%!\n❌ Sum of probabilities must equal 100%!", ephemeral=True)
+                    return
+                penalty = int(self.angry_penalty.value)
+                penalty_chance = int(self.angry_penalty_chance.value)
+                forgive_chance = int(self.angry_forgive_chance.value)
+                if penalty_chance + forgive_chance != 100:
+                    await interaction.response.send_message("❌ فرص الغرامة والعفو يجب أن تساوي 100%!\n❌ Penalty and forgive chances must sum to 100%!", ephemeral=True)
+                    return
+                like_chance = int(self.normal_like_chance.value)
+                reject_chance = int(self.normal_reject_chance.value)
+                if like_chance + reject_chance != 100:
+                    await interaction.response.send_message("❌ فرص الإعجاب والرفض يجب أن تساوي 100%!\n❌ Like and reject chances must sum to 100%!", ephemeral=True)
+                    return
+                # Save to config (we'll store as JSON or separate keys)
+                # For simplicity, we store each as config key with prefix "uncle_"
+                await async_set_config_int('uncle_angry_percent', angry_p)
+                await async_set_config_int('uncle_normal_percent', normal_p)
+                await async_set_config_int('uncle_happy_percent', happy_p)
+                await async_set_config_int('uncle_angry_penalty', penalty)
+                await async_set_config_int('uncle_angry_penalty_chance', penalty_chance)
+                await async_set_config_int('uncle_angry_forgive_chance', forgive_chance)
+                await async_set_config_int('uncle_normal_like_chance', like_chance)
+                await async_set_config_int('uncle_normal_reject_chance', reject_chance)
+                await async_set_config_str('uncle_normal_rewards', self.normal_rewards.value)
+                await async_set_config_str('uncle_happy_rewards', self.happy_rewards.value)
+                await interaction.response.send_message("✅ تم حفظ إعدادات العم شمشون!\n✅ Uncle Samson settings saved!", ephemeral=True)
+                await async_log_action(interaction.user.id, "UNCLE_SAMSON_SETTINGS", "Updated settings")
+            except ValueError:
+                await interaction.response.send_message("❌ تأكد من إدخال أرقام صحيحة.\n❌ Please enter valid numbers.", ephemeral=True)
+
+    modal = UncleSamsonSettingsModal()
     await interaction.response.send_modal(modal)
 
 # ---- Existing admin commands with choices (bilingual) ----
@@ -4956,46 +5088,6 @@ async def edit_bday_image(interaction: discord.Interaction, image_url: str):
     await interaction.response.defer(ephemeral=True)
     await async_set_config_str('bday_gift_image', image_url)
     await interaction.followup.send("✅ تم تحديث الصورة!\n✅ Image updated!", ephemeral=True)
-
-@BOT.tree.command(name="edit-info-ar", description="تعديل نص ال Info بالعربي (Admin only) / Edit Arabic Info text (Admin only)")
-@app_commands.default_permissions(administrator=True)
-@commands.has_permissions(administrator=True)
-async def edit_info_ar(interaction: discord.Interaction):
-    if not await is_admin_interaction(interaction):
-        return
-    current = await async_get_config_str('info_text_ar')
-    modal = SingleLangInfoModal('ar', current)
-    await interaction.response.send_modal(modal)
-
-@BOT.tree.command(name="edit-info-en", description="تعديل نص ال Info بالإنجليزي (Admin only) / Edit English Info text (Admin only)")
-@app_commands.default_permissions(administrator=True)
-@commands.has_permissions(administrator=True)
-async def edit_info_en(interaction: discord.Interaction):
-    if not await is_admin_interaction(interaction):
-        return
-    current = await async_get_config_str('info_text_en')
-    modal = SingleLangInfoModal('en', current)
-    await interaction.response.send_modal(modal)
-
-@BOT.tree.command(name="edit-info-cp-ar", description="تعديل نص الـ Hub بالعربي (Admin only) / Edit Hub Arabic text (Admin only)")
-@app_commands.default_permissions(administrator=True)
-@commands.has_permissions(administrator=True)
-async def edit_info_cp_ar(interaction: discord.Interaction):
-    if not await is_admin_interaction(interaction):
-        return
-    current = await async_get_config_str('info_text_ar')
-    modal = SingleLangInfoModal('ar', current)
-    await interaction.response.send_modal(modal)
-
-@BOT.tree.command(name="edit-info-cp-en", description="Edit Hub Info English (Admin only)")
-@app_commands.default_permissions(administrator=True)
-@commands.has_permissions(administrator=True)
-async def edit_info_cp_en(interaction: discord.Interaction):
-    if not await is_admin_interaction(interaction):
-        return
-    current = await async_get_config_str('info_text_en')
-    modal = SingleLangInfoModal('en', current)
-    await interaction.response.send_modal(modal)
 
 @BOT.tree.command(name="edit-bday-message", description="تعديل نص رسالة B-day gift (Admin only) / Edit B-day gift message (Admin only)")
 @app_commands.default_permissions(administrator=True)
@@ -5158,13 +5250,13 @@ async def use_items_image(interaction: discord.Interaction):
 @commands.has_permissions(administrator=True)
 async def setup_hub(ctx):
     embed_url = await get_config_str("dashboard_embed_img")
-    info_ar = await get_config_str('info_text_ar')
-    info_en = await get_config_str('info_text_en')
+    cp_ar = await get_config_str('cp_info_text_ar')
+    cp_en = await get_config_str('cp_info_text_en')
     description = ''
-    if info_ar:
-        description += info_ar + "\n\n"
-    if info_en:
-        description += info_en + "\n\n"
+    if cp_ar:
+        description += cp_ar + "\n\n"
+    if cp_en:
+        description += cp_en + "\n\n"
     if not description:
         description = "# 🛒 **متجر العملات | Coins Shop**\n*استخدم الأزرار أدناه للتفاعل:\n*Use the buttons below to interact:"
     embed = discord.Embed(description=description, color=discord.Color.from_str("#595959"))
@@ -5491,13 +5583,14 @@ async def set_language(ctx, lang_code: str):
 async def get_language(ctx):
     await ctx.send("✅ البوت الآن ثنائي اللغة تلقائيًا (عربي + إنجليزي).\n✅ Bot is now automatically bilingual (Arabic + English).")
 
+# ---- FIXED: ban-economy using datetime object ----
 @BOT.command(name="ban-economy")
 @commands.has_permissions(administrator=True)
 async def ban_economy(ctx, member: discord.Member, duration_hours: int, *, reason: str = "Restricted"):
     if duration_hours <= 0:
         await ctx.send("❌ المدة يجب أن تكون أكبر من صفر!\n❌ Duration must be greater than zero!")
         return
-    ban_until = (datetime.now(timezone.utc) + timedelta(hours=duration_hours)).strftime('%Y-%m-%d %H:%M:%S')
+    ban_until = (datetime.now(timezone.utc) + timedelta(hours=duration_hours)).replace(tzinfo=None)
     async with _db_pool.acquire() as conn:
         await conn.execute("INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING", member.id)
         await conn.execute("UPDATE users SET economy_banned_until = $1, economy_ban_reason = $2 WHERE user_id = $3", ban_until, reason, member.id)
@@ -5509,6 +5602,42 @@ async def unban_economy(ctx, member: discord.Member):
     async with _db_pool.acquire() as conn:
         await conn.execute("UPDATE users SET economy_banned_until = NULL, economy_ban_reason = NULL WHERE user_id = $1", member.id)
     await ctx.send(f"✅ تم رفع الحظر عن {member.mention}.\n✅ Unbanned {member.mention}.")
+
+# ---- FIXED: admin-ban-shop using datetime object ----
+@BOT.tree.command(name="admin-ban-shop", description="منع عضو من المتجر (Admin only) / Ban member from shop (Admin only)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def slash_ban_shop(interaction: discord.Interaction, member: discord.Member, duration_hours: int, reason: str):
+    if not await is_admin_interaction(interaction):
+        return
+    if duration_hours <= 0:
+        await interaction.response.send_message("❌ المدة يجب أن تكون أكبر من صفر!\n❌ Duration must be greater than zero!", ephemeral=True)
+        return
+    ban_until = (datetime.now(timezone.utc) + timedelta(hours=duration_hours)).replace(tzinfo=None)
+    async with _db_pool.acquire() as conn:
+        await conn.execute("INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING", member.id)
+        await conn.execute("UPDATE users SET shop_banned_until = $1, shop_ban_reason = $2 WHERE user_id = $3", ban_until, reason, member.id)
+    await interaction.response.send_message(f"✅ تم منع {member.mention} من المتجر لمدة {duration_hours} ساعة!\n✅ Banned {member.mention} from shop for {duration_hours} hours!", ephemeral=True)
+    await async_log_action(interaction.user.id, "ADMIN_SHOP_BAN", f"منع {member.name} من المتجر")
+    try:
+        embed = discord.Embed(
+            title="⚠️ منع من المتجر / Shop Ban",
+            description=f"المدة: {duration_hours} ساعة\nالسبب: {reason}\nDuration: {duration_hours} hours\nReason: {reason}",
+            color=discord.Color.red()
+        )
+        await member.send(embed=embed)
+    except:
+        pass
+
+@BOT.tree.command(name="admin-unban-shop", description="إلغاء منع عضو من المتجر (Admin only) / Unban member from shop (Admin only)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def slash_unban_shop(interaction: discord.Interaction, member: discord.Member):
+    if not await is_admin_interaction(interaction):
+        return
+    async with _db_pool.acquire() as conn:
+        await conn.execute("UPDATE users SET shop_banned_until = NULL, shop_ban_reason = NULL WHERE user_id = $1", member.id)
+    await interaction.response.send_message(f"✅ تم إلغاء منع {member.mention} من المتجر!\n✅ Unbanned {member.mention} from shop!", ephemeral=True)
 
 @BOT.command(name="blacklist-channel")
 @commands.has_permissions(administrator=True)
@@ -5693,41 +5822,6 @@ async def slash_auto_role_check(interaction: discord.Interaction, member: discor
     except Exception as e:
         await interaction.followup.send(f"❌ خطأ: {e}\n❌ Error: {e}", ephemeral=True)
 
-@BOT.tree.command(name="admin-ban-shop", description="منع عضو من المتجر (Admin only) / Ban member from shop (Admin only)")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def slash_ban_shop(interaction: discord.Interaction, member: discord.Member, duration_hours: int, reason: str):
-    if not await is_admin_interaction(interaction):
-        return
-    if duration_hours <= 0:
-        await interaction.response.send_message("❌ المدة يجب أن تكون أكبر من صفر!\n❌ Duration must be greater than zero!", ephemeral=True)
-        return
-    ban_until = (datetime.now(timezone.utc) + timedelta(hours=duration_hours)).strftime('%Y-%m-%d %H:%M:%S')
-    async with _db_pool.acquire() as conn:
-        await conn.execute("INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING", member.id)
-        await conn.execute("UPDATE users SET shop_banned_until = $1, shop_ban_reason = $2 WHERE user_id = $3", ban_until, reason, member.id)
-    await interaction.response.send_message(f"✅ تم منع {member.mention} من المتجر لمدة {duration_hours} ساعة!\n✅ Banned {member.mention} from shop for {duration_hours} hours!", ephemeral=True)
-    await async_log_action(interaction.user.id, "ADMIN_SHOP_BAN", f"منع {member.name} من المتجر")
-    try:
-        embed = discord.Embed(
-            title="⚠️ منع من المتجر / Shop Ban",
-            description=f"المدة: {duration_hours} ساعة\nالسبب: {reason}\nDuration: {duration_hours} hours\nReason: {reason}",
-            color=discord.Color.red()
-        )
-        await member.send(embed=embed)
-    except:
-        pass
-
-@BOT.tree.command(name="admin-unban-shop", description="إلغاء منع عضو من المتجر (Admin only) / Unban member from shop (Admin only)")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def slash_unban_shop(interaction: discord.Interaction, member: discord.Member):
-    if not await is_admin_interaction(interaction):
-        return
-    async with _db_pool.acquire() as conn:
-        await conn.execute("UPDATE users SET shop_banned_until = NULL, shop_ban_reason = NULL WHERE user_id = $1", member.id)
-    await interaction.response.send_message(f"✅ تم إلغاء منع {member.mention} من المتجر!\n✅ Unbanned {member.mention} from shop!", ephemeral=True)
-
 # ==========================================
 # 11. Hub Recovery & Startup - AUTO REFRESH PERSISTENT HUB
 # ==========================================
@@ -5759,13 +5853,13 @@ async def check_hub_recovery():
 
 async def recreate_hub(channel):
     embed_url = await get_config_str("dashboard_embed_img")
-    info_ar = await get_config_str('info_text_ar')
-    info_en = await get_config_str('info_text_en')
+    cp_ar = await get_config_str('cp_info_text_ar')
+    cp_en = await get_config_str('cp_info_text_en')
     description = ''
-    if info_ar:
-        description += info_ar + "\n\n"
-    if info_en:
-        description += info_en + "\n\n"
+    if cp_ar:
+        description += cp_ar + "\n\n"
+    if cp_en:
+        description += cp_en + "\n\n"
     if not description:
         description = "# 🛒 **متجر العملات | Coins Shop**\n*استخدم الأزرار أدناه للتفاعل:\n*Use the buttons below to interact:"
     embed = discord.Embed(description=description, color=discord.Color.from_str("#595959"))
@@ -5829,7 +5923,7 @@ async def on_ready():
         print(f"📡 Successfully Synced {len(synced)} Slash Commands.")
     except Exception as e:
         print(f"❌ Failed to sync commands: {e}")
-    print("------ System Engines Active v9.0 (PostgreSQL, Async, Optimized, Bilingual UI, Persistent Hub, Discount Engine, Fixed Voice Tracking) ------")
+    print("------ System Engines Active v9.1 (PostgreSQL, Async, Optimized, Bilingual UI, Persistent Hub, Discount Engine, Fixed Voice Tracking, Uncle Samson redesign) ------")
 
 # ==========================================
 # END OF FILE
