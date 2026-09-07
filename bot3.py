@@ -3128,10 +3128,8 @@ class ShopDropdown(discord.ui.Select):
             discounted, discount_percent = self.discounted_prices.get(item_key, (base_price, 0))
             # Build label with clean formatting
             if discount_percent > 0:
-                # Show original price struck through, discounted price with emoji and discount emoji
-                original_str = f"{base_price} {COIN_EMOJI}"
                 discounted_str = f"{discounted} {COIN_EMOJI}"
-                label = f"{display_name} — {discounted_str} {DISCOUNT_EMOJI} {discount_percent}% OFF"
+                label = f"{DISCOUNT_EMOJI} {display_name} — {discounted_str} ({discount_percent}% OFF) {COIN_EMOJI}"
             else:
                 label = f"{display_name} — {base_price} {COIN_EMOJI}"
             # Truncate if too long (max 100 chars for label)
@@ -4982,6 +4980,7 @@ async def slash_trade(interaction: discord.Interaction, target: discord.Member, 
         return
     if not await check_commands_channel(interaction):
         return
+    await interaction.response.defer(ephemeral=True)
     await initiate_trade(interaction, target, requested_item, quantity, offer)
 
 @BOT.tree.command(name="flash", description="استخدام فلاش على عضو / Use Flash on a member")
@@ -4991,6 +4990,7 @@ async def slash_flash(interaction: discord.Interaction, target: discord.Member):
         return
     if not await check_commands_channel(interaction):
         return
+    await interaction.response.defer(ephemeral=True)
     await apply_flash(interaction, target)
 
 @BOT.tree.command(name="ghost", description="إرسال رسالة مجهولة (شبح) / Send an anonymous message (Ghost)")
@@ -5004,6 +5004,7 @@ async def slash_ghost(interaction: discord.Interaction, message: str, channel: d
         return
     if not await check_commands_channel(interaction):
         return
+    await interaction.response.defer(ephemeral=True)
     await send_ghost_message(interaction, message, channel, media)
 
 @BOT.tree.command(name="espresso", description="استخدام إسبريسو (عادي أو برو) / Use Espresso (regular or pro)")
@@ -5041,6 +5042,7 @@ async def slash_blz_transfer(interaction: discord.Interaction, target: discord.M
         return
     if not await check_commands_channel(interaction):
         return
+    await interaction.response.defer(ephemeral=True)
     await transfer_coins(interaction, target, amount, reason)
 
 # ---- NEW Admin commands for info editing ----
@@ -5821,18 +5823,30 @@ async def slash_cp_image_change(interaction: discord.Interaction, image_url: str
 @BOT.tree.command(name="admin-wipe-user", description="مسح جميع بيانات عضو / Wipe user data (Admin only)")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
-async def slash_wipe_user(interaction: discord.Interaction, member: discord.Member):
+@app_commands.describe(user_id="معرف المستخدم (رقمي) / User ID (numeric)")
+async def slash_wipe_user(interaction: discord.Interaction, user_id: str):
     if not await is_admin_interaction(interaction):
         return
+    try:
+        uid = int(user_id)
+    except ValueError:
+        await interaction.response.send_message("❌ يجب إدخال معرف رقمي صحيح.\n❌ Please enter a valid numeric ID.", ephemeral=True)
+        return
+    # التحقق من وجود المستخدم في قاعدة البيانات
     async with _db_pool.acquire() as conn:
-        await conn.execute("INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING", member.id)
+        row = await conn.fetchrow("SELECT user_id FROM users WHERE user_id = $1", uid)
+        if not row:
+            await interaction.response.send_message(f"❌ المستخدم ذو المعرف `{uid}` غير موجود في قاعدة البيانات.\n❌ User with ID `{uid}` not found in database.", ephemeral=True)
+            return
+    # تنفيذ wipe
+    async with _db_pool.acquire() as conn:
         await conn.execute("""UPDATE users SET balance = 0, flashbang_count = 0, shield_count = 0, 
                           espresso_count = 0, ticket_count = 0, ghost_count = 0, kamikaze_uses = 0, 
                           joker_trolls = 0, lucky_arrow_count = 0, time_freeze_count = 0, 
                           advanced_shield_count = 0, espresso_pro_count = 0 
-                          WHERE user_id = $1""", member.id)
-    await interaction.response.send_message(f"✅ تم مسح بيانات {member.mention}!\n✅ Wiped data for {member.mention}!", ephemeral=True)
-    await async_log_action(interaction.user.id, "ADMIN_WIPE_USER", f"مسح بيانات {member.name}")
+                          WHERE user_id = $1""", uid)
+    await interaction.response.send_message(f"✅ تم مسح بيانات المستخدم ذو المعرف `{uid}`!\n✅ Wiped data for user ID `{uid}`!", ephemeral=True)
+    await async_log_action(interaction.user.id, "ADMIN_WIPE_USER", f"مسح بيانات المستخدم {uid}")
 
 @BOT.tree.command(name="admin-transfer-coins", description="تحويل عملات بين عضوين / Transfer coins between members (Admin only)")
 @app_commands.default_permissions(administrator=True)
