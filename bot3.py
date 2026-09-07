@@ -373,6 +373,17 @@ async def init_db():
             ('discount_cycle_start', "", None),
             ('discount_cycle_expiry', "", None),
             ('discount_items', '[]', None),
+            # Uncle Samson settings
+            ('uncle_angry_percent', None, 20),
+            ('uncle_normal_percent', None, 45),
+            ('uncle_happy_percent', None, 35),
+            ('uncle_angry_penalty', None, 200),
+            ('uncle_angry_penalty_chance', None, 60),
+            ('uncle_angry_forgive_chance', None, 40),
+            ('uncle_normal_like_chance', None, 50),
+            ('uncle_normal_reject_chance', None, 50),
+            ('uncle_normal_rewards', '400,500,600,700,800', None),
+            ('uncle_happy_rewards', '1000,1500,Flashbang,Shield,X4 Ticket', None),
         ]
         for key, v_str, v_int in default_config:
             if v_str is not None:
@@ -2809,7 +2820,7 @@ class BirthdayGiftModal(discord.ui.Modal):
             pass
 
 # ==========================================
-# Uncle Shamshon Views and Modals (Bilingual) - REDESIGNED
+# Uncle Shamshon Answer View and Modal (REDESIGNED with dynamic config)
 # ==========================================
 
 class UncleShamshonAnswerView(discord.ui.View):
@@ -2849,11 +2860,7 @@ class UncleShamshonCancelConfirmView(discord.ui.View):
     @discord.ui.button(label="✅ نعم، أريد الإلغاء / Yes, Cancel", style=discord.ButtonStyle.danger)
     async def confirm_cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        if self.mood == "angry":
-            penalty = 200
-        else:
-            penalty = 0  # Normal and Happy have no penalty for cancel? Actually new spec doesn't mention cancel.
-        # In new design, cancel should not be tied to mood? We'll keep simple.
+        # No penalty for cancel in new logic
         await interaction.followup.send("❌ تم الإلغاء.\n❌ Cancelled.", ephemeral=True)
         self.stop()
         await asyncio.sleep(5)
@@ -2899,21 +2906,28 @@ class UncleShamshonAnswerModal(discord.ui.Modal):
         await asyncio.sleep(2)
         await safe_delete_message(thinking_msg)
 
-        # New logic based on mood
+        # ---- Dynamic logic based on config ----
+        # Read uncle samson settings from config
         if self.mood == "angry":
-            # 60% penalty 200 coins, 40% forgive
-            if random.random() < 0.6:
-                # Penalty
-                await async_update_balance(self.user_id, -200, "Uncle Samson angry penalty")
-                result_msg = f"😡 العم شمشون غاضب! خصم 200 {COIN_EMOJI}.\n😡 Uncle Samson is angry! Deducted 200 {COIN_EMOJI}."
-                await async_log_action(self.user_id, "UNCLE_SHAMSHON_ANGRY_PENALTY", "خصم 200")
+            penalty = await async_get_config_int('uncle_angry_penalty') or 200
+            penalty_chance = await async_get_config_int('uncle_angry_penalty_chance') or 60
+            forgive_chance = await async_get_config_int('uncle_angry_forgive_chance') or 40
+            if random.random() * 100 < penalty_chance:
+                await async_update_balance(self.user_id, -penalty, "Uncle Samson angry penalty")
+                result_msg = f"😡 العم شمشون غاضب! خصم {penalty} {COIN_EMOJI}.\n😡 Uncle Samson is angry! Deducted {penalty} {COIN_EMOJI}."
+                await async_log_action(self.user_id, "UNCLE_SHAMSHON_ANGRY_PENALTY", f"خصم {penalty}")
             else:
                 result_msg = f"😡 العم شمشون غاضب لكنه عفا عنك! لا خصم.\n😡 Uncle Samson is angry but forgave you! No penalty."
                 await async_log_action(self.user_id, "UNCLE_SHAMSHON_ANGRY_FORGIVE", "عفا")
         elif self.mood == "normal":
-            # 50% like -> reward 400-800 random
-            if random.random() < 0.5:
-                reward = random.choice([400, 500, 600, 700, 800])
+            like_chance = await async_get_config_int('uncle_normal_like_chance') or 50
+            reject_chance = await async_get_config_int('uncle_normal_reject_chance') or 50
+            rewards_str = await async_get_config_str('uncle_normal_rewards') or '400,500,600,700,800'
+            rewards = [int(x.strip()) for x in rewards_str.split(',') if x.strip().isdigit()]
+            if not rewards:
+                rewards = [400, 500, 600, 700, 800]
+            if random.random() * 100 < like_chance:
+                reward = random.choice(rewards)
                 await async_update_balance(self.user_id, reward, "Uncle Samson normal reward")
                 result_msg = f"😐 العم شمشون بمزاج عادي، إجابتك جيدة! حصلت على {reward} {COIN_EMOJI}.\n😐 Uncle Samson is in a normal mood, your answer is good! You got {reward} {COIN_EMOJI}."
                 await async_log_action(self.user_id, "UNCLE_SHAMSHON_NORMAL_REWARD", f"مكافأة {reward}")
@@ -2921,24 +2935,33 @@ class UncleShamshonAnswerModal(discord.ui.Modal):
                 result_msg = f"😐 العم شمشون بمزاج عادي، لم تعجبه إجابتك. لا مكافأة ولا خصم.\n😐 Uncle Samson is in a normal mood, he didn't like your answer. No reward or penalty."
                 await async_log_action(self.user_id, "UNCLE_SHAMSHON_NORMAL_REJECT", "رفض")
         else:  # happy
-            # 100% like, reward from [1000, 1500, Flashbang, Shield, X4 Ticket]
-            rewards = [1000, 1500, "Flashbang", "Shield", "X4 Ticket"]
+            rewards_str = await async_get_config_str('uncle_happy_rewards') or '1000,1500,Flashbang,Shield,X4 Ticket'
+            rewards = [x.strip() for x in rewards_str.split(',') if x.strip()]
+            if not rewards:
+                rewards = ['1000', '1500', 'Flashbang', 'Shield', 'X4 Ticket']
             reward = random.choice(rewards)
-            if isinstance(reward, int):
-                await async_update_balance(self.user_id, reward, "Uncle Samson happy reward")
-                result_msg = f"😊 العم شمشون سعيد جدًا! حصلت على {reward} {COIN_EMOJI}.\n😊 Uncle Samson is very happy! You got {reward} {COIN_EMOJI}."
-                await async_log_action(self.user_id, "UNCLE_SHAMSHON_HAPPY_REWARD_COINS", f"{reward} coins")
+            if reward.isdigit():
+                reward_val = int(reward)
+                await async_update_balance(self.user_id, reward_val, "Uncle Samson happy reward")
+                result_msg = f"😊 العم شمشون سعيد جدًا! حصلت على {reward_val} {COIN_EMOJI}.\n😊 Uncle Samson is very happy! You got {reward_val} {COIN_EMOJI}."
+                await async_log_action(self.user_id, "UNCLE_SHAMSHON_HAPPY_REWARD_COINS", f"{reward_val} coins")
             else:
                 item_map = {
                     "Flashbang": "flashbang_count",
                     "Shield": "shield_count",
                     "X4 Ticket": "ticket_count"
                 }
-                col = item_map[reward]
-                async with _db_pool.acquire() as conn:
-                    await conn.execute(f"UPDATE users SET {col} = {col} + 1 WHERE user_id = $1", self.user_id)
-                result_msg = f"😊 العم شمشون سعيد جدًا! حصلت على **{reward}**.\n😊 Uncle Samson is very happy! You got **{reward}**."
-                await async_log_action(self.user_id, "UNCLE_SHAMSHON_HAPPY_REWARD_ITEM", f"{reward}")
+                col = item_map.get(reward)
+                if col:
+                    async with _db_pool.acquire() as conn:
+                        await conn.execute(f"UPDATE users SET {col} = {col} + 1 WHERE user_id = $1", self.user_id)
+                    result_msg = f"😊 العم شمشون سعيد جدًا! حصلت على **{reward}**.\n😊 Uncle Samson is very happy! You got **{reward}**."
+                    await async_log_action(self.user_id, "UNCLE_SHAMSHON_HAPPY_REWARD_ITEM", f"{reward}")
+                else:
+                    # fallback to coins
+                    await async_update_balance(self.user_id, 1000, "Uncle Samson happy fallback")
+                    result_msg = f"😊 العم شمشون سعيد جدًا! حصلت على 1000 {COIN_EMOJI} (بديل).\n😊 Uncle Samson is very happy! You got 1000 {COIN_EMOJI} (fallback)."
+                    await async_log_action(self.user_id, "UNCLE_SHAMSHON_HAPPY_REWARD_FALLBACK", "1000 coins")
 
         result_embed = discord.Embed(
             title="🎭 قرار العم شمشون / Uncle Samson's Decision",
@@ -3036,14 +3059,21 @@ async def update_daily_offer():
 async def get_price_with_discount(item_key):
     return await get_discounted_price(item_key)
 
-# ---- Shop Dropdown with discount display (FIXED: no asyncio.run) ----
+# ---- Shop Quantity Modal (FIXED label length) ----
 class ShopQuantityModal(discord.ui.Modal):
-    def __init__(self, item_key, unit_price, item_display=None):
+    def __init__(self, item_key, unit_price):
         super().__init__(title="كمية الشراء / Purchase Quantity")
         self.item_key = item_key
         self.unit_price = unit_price
-        self.item_display = item_display or item_key
-        self.qty_input = discord.ui.TextInput(label=f"الكمية (1-50) @ {unit_price} {COIN_EMOJI} لكل وحدة / Quantity (1-50) @ {unit_price} {COIN_EMOJI} each", default="1", max_length=2, required=True)
+        # Short label, price in placeholder
+        placeholder = f"{item_key} – {unit_price} {COIN_EMOJI} لكل وحدة"
+        self.qty_input = discord.ui.TextInput(
+            label="الكمية (1-50)",
+            placeholder=placeholder,
+            default="1",
+            max_length=2,
+            required=True
+        )
         self.add_item(self.qty_input)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -3067,14 +3097,14 @@ class ShopQuantityModal(discord.ui.Modal):
             balance = row['balance'] if row else 1000
         embed = discord.Embed(
             title="🛒 تأكيد الشراء / Confirm Purchase",
-            description=f"**الأيتم / Item:** {self.item_display}\n**الكمية / Quantity:** {quantity}\n**السعر الإجمالي / Total:** {total_price} {COIN_EMOJI}\n**رصيدك بعد الشراء / Your balance after purchase:** {balance - total_price} {COIN_EMOJI}",
+            description=f"**الأيتم / Item:** {self.item_key}\n**الكمية / Quantity:** {quantity}\n**السعر الإجمالي / Total:** {total_price} {COIN_EMOJI}\n**رصيدك بعد الشراء / Your balance after purchase:** {balance - total_price} {COIN_EMOJI}",
             color=discord.Color.blue()
         )
         view = ConfirmPurchaseView(interaction.user.id, self.item_key, quantity, total_price)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
+# ---- Shop Dropdown with clean price display ----
 class ShopDropdown(discord.ui.Select):
-    # Accept discounted_prices dict: {item_key: (discounted_price, percent)}
     def __init__(self, price_cache, discounted_prices):
         self.price_cache = price_cache or {}
         self.discounted_prices = discounted_prices or {}
@@ -3096,17 +3126,21 @@ class ShopDropdown(discord.ui.Select):
             }.get(item_key, item_key)
             base_price = self.price_cache.get(item_key, 1000)
             discounted, discount_percent = self.discounted_prices.get(item_key, (base_price, 0))
+            # Build label with clean formatting
             if discount_percent > 0:
-                price_display = f"{strike_text(f'{base_price} {COIN_EMOJI}')} {discounted} {COIN_EMOJI} **({discount_percent}% OFF)** {DISCOUNT_EMOJI}"
+                # Show original price struck through, discounted price with emoji and discount emoji
+                original_str = f"{base_price} {COIN_EMOJI}"
+                discounted_str = f"{discounted} {COIN_EMOJI}"
+                label = f"{display_name} — {discounted_str} {DISCOUNT_EMOJI} {discount_percent}% OFF"
             else:
-                price_display = f"{base_price} {COIN_EMOJI}"
-            label = f"{display_name} - {price_display}"
-            emoji = display_name.split()[0] if display_name.startswith(('💥','🛡️','☕','🎰','👻',EMOJI_TARGET,EMOJI_CLOCK,'🕵️','💣','🦹')) else None
+                label = f"{display_name} — {base_price} {COIN_EMOJI}"
+            # Truncate if too long (max 100 chars for label)
+            if len(label) > 100:
+                label = label[:97] + "..."
             options.append(
                 discord.SelectOption(
-                    label=label[:100],
+                    label=label,
                     value=item_key,
-                    emoji=emoji
                 )
             )
         super().__init__(placeholder="اختر أيتم أو رتبة للشراء... / Select an item or role to buy...", options=options[:25])
@@ -3125,13 +3159,14 @@ class ShopDropdown(discord.ui.Select):
         item = self.values[0]
         discounted_price, discount_percent = self.discounted_prices.get(item, (await get_price(item), 0))
         base_price = self.price_cache.get(item, 1000)
-        if discount_percent > 0:
-            price_display = f"{strike_text(f'{base_price} {COIN_EMOJI}')} {discounted_price} {COIN_EMOJI} **({discount_percent}% OFF)** {DISCOUNT_EMOJI}"
-        else:
-            price_display = f"{base_price} {COIN_EMOJI}"
         if item in ROLE_SHOP_ITEMS:
             await interaction.response.defer(ephemeral=True)
             view = ConfirmPurchaseView(interaction.user.id, item, 1, discounted_price)
+            # Build description with price info
+            if discount_percent > 0:
+                price_display = f"{strike_text(f'{base_price} {COIN_EMOJI}')} {discounted_price} {COIN_EMOJI} **({discount_percent}% OFF)** {DISCOUNT_EMOJI}"
+            else:
+                price_display = f"{base_price} {COIN_EMOJI}"
             embed = discord.Embed(
                 title="🛒 تأكيد الشراء / Confirm Purchase",
                 description=f"**الرتبة / Role:** {item}\n**السعر / Price:** {price_display}",
@@ -3139,7 +3174,7 @@ class ShopDropdown(discord.ui.Select):
             )
             await interaction.followup.send(embed=embed, view=view, ephemeral=True)
         else:
-            await interaction.response.send_modal(ShopQuantityModal(item, discounted_price, item_display=f"{item} ({price_display})"))
+            await interaction.response.send_modal(ShopQuantityModal(item, discounted_price))
 
 class ConfirmPurchaseView(discord.ui.View):
     def __init__(self, user_id, item, quantity, total_price):
@@ -3209,10 +3244,46 @@ async def send_item_balance_dm(user: discord.User, action: str, item: str = None
     except Exception as e:
         print(f"[DM] Failed to send DM to {user.id}: {e}")
 
-# ==========================================
-# PROCESS SHOP PURCHASE (Fixed for Joker & Kamikaze permanent)
-# ==========================================
+# ---- Daily purchase limit functions (FIXED) ----
+async def get_daily_limit(item_type):
+    """Return daily purchase limit for an item, or None if not set."""
+    return await get_config_int(f'daily_limit_{item_type}')
 
+async def check_daily_purchase_limit(user_id, item_type, quantity):
+    """Check if user can purchase given quantity of item_type today. Returns (can_purchase, purchased_today)."""
+    today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+    limit = await get_daily_limit(item_type)
+    if limit is None or limit == 0:
+        return True, 0  # No limit
+    async with _db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT purchased_today, last_purchase_date FROM user_daily_limits WHERE user_id = $1 AND item_type = $2",
+            user_id, item_type
+        )
+        if row:
+            if row['last_purchase_date'] != today:
+                purchased = 0
+            else:
+                purchased = row['purchased_today']
+        else:
+            purchased = 0
+        if purchased + quantity > limit:
+            return False, purchased
+        return True, purchased
+
+async def record_daily_purchase(user_id, item_type, quantity):
+    """Record a purchase for daily limit tracking."""
+    today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+    async with _db_pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO user_daily_limits (user_id, item_type, purchased_today, last_purchase_date)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (user_id, item_type) DO UPDATE SET
+                purchased_today = user_daily_limits.purchased_today + EXCLUDED.purchased_today,
+                last_purchase_date = EXCLUDED.last_purchase_date
+        """, user_id, item_type, quantity, today)
+
+# ---- PROCESS SHOP PURCHASE (Fixed for Joker & Kamikaze permanent) ----
 async def process_shop_purchase_execute(interaction, item, quantity, total_price):
     # total_price already includes discount
     can_purchase, purchased = await async_check_daily_purchase_limit(interaction.user.id, item, quantity)
@@ -4028,6 +4099,21 @@ class ItemsSubMenuView(discord.ui.View):
         c2 = c1 + await async_get_config_int("lucky_rare")
         c3 = c2 + await async_get_config_int("lucky_uncle")
         msg = None
+        # Read uncle samson probabilities from config
+        angry_p = await async_get_config_int('uncle_angry_percent') or 20
+        normal_p = await async_get_config_int('uncle_normal_percent') or 45
+        happy_p = await async_get_config_int('uncle_happy_percent') or 35
+        # Normalize if sum != 100
+        total_p = angry_p + normal_p + happy_p
+        if total_p != 100:
+            # simple normalization
+            angry_p = int(angry_p / total_p * 100)
+            normal_p = int(normal_p / total_p * 100)
+            happy_p = 100 - angry_p - normal_p
+            if happy_p < 0: happy_p = 0
+            # adjust if still not 100 due to rounding
+            diff = 100 - (angry_p + normal_p + happy_p)
+            happy_p += diff
         if rand <= c1:
             cash_back = random.randint(600, 2000)
             async with _db_pool.acquire() as conn:
@@ -4041,11 +4127,11 @@ class ItemsSubMenuView(discord.ui.View):
             msg = f"📦 أسطوري/نادر! فتحت صندوقاً ووجدت بداخله: **{won_item.replace('_count', '')}**!\n📦 Rare/Epic! You opened a case and found: **{won_item.replace('_count', '')}**!"
             await async_log_action(interaction.user.id, "LUCKY_BOX_WIN_RARE", f"ربح {won_item.replace('_count', '')}")
         elif rand <= c3:
-            # Mood selection with new probabilities: Angry 20%, Normal 45%, Happy 35%
-            mood_roll = random.random()
-            if mood_roll < 0.20:
+            # Determine mood based on config probabilities
+            mood_roll = random.random() * 100
+            if mood_roll < angry_p:
                 mood = "angry"
-            elif mood_roll < 0.65:
+            elif mood_roll < angry_p + normal_p:
                 mood = "normal"
             else:
                 mood = "happy"
@@ -5008,7 +5094,6 @@ async def uncle_samson(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
     # Open a modal to adjust settings
-    # For simplicity, we'll use a modal with inputs for each parameter.
     class UncleSamsonSettingsModal(discord.ui.Modal):
         def __init__(self):
             super().__init__(title="⚙️ إعدادات العم شمشون / Uncle Samson Settings")
@@ -5047,8 +5132,7 @@ async def uncle_samson(interaction: discord.Interaction):
                 if like_chance + reject_chance != 100:
                     await interaction.response.send_message("❌ فرص الإعجاب والرفض يجب أن تساوي 100%!\n❌ Like and reject chances must sum to 100%!", ephemeral=True)
                     return
-                # Save to config (we'll store as JSON or separate keys)
-                # For simplicity, we store each as config key with prefix "uncle_"
+                # Save to config
                 await async_set_config_int('uncle_angry_percent', angry_p)
                 await async_set_config_int('uncle_normal_percent', normal_p)
                 await async_set_config_int('uncle_happy_percent', happy_p)
