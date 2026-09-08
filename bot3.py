@@ -1,10 +1,8 @@
 # ==========================================
-# bot3.py – Final Fixed Version v2
+# bot3.py – Final Fixed Version
 # All changes: interaction lifecycle standardised,
 # admin-wipe-user supports User ID, lucky-box-price added,
-# daily offer applied to actual purchase, modal labels fixed,
-# global shop ban, Kamikaze/Joker 1-use, Smuggler warning DM,
-# editable control panel text, updated emojis.
+# daily offer applied to actual purchase, modal labels fixed.
 # ==========================================
 
 import discord
@@ -68,9 +66,8 @@ _db_pool: Pool = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Updated emoji IDs as per requirements
-COIN_EMOJI = "<:coin23Photoroom:1540370327199031366>"
-DISCOUNT_EMOJI = "<:6188700:1546955932339015700>"
+COIN_EMOJI = "<:coin23Photoroom:1534905658766266379>"
+DISCOUNT_EMOJI = "<:6188700:1546291332350353428>"
 
 async def init_db_pool():
     global _db_pool
@@ -167,12 +164,21 @@ async def init_db():
                 last_reward_timestamp DOUBLE PRECISION DEFAULT 0
             )
         """)
-        # FIX: Add voice_start_timestamp column if it doesn't exist
+        # FIX: Add voice_start_timestamp column if it doesn't exist (safer check)
         try:
-            await conn.execute("ALTER TABLE voice_tracking ADD COLUMN IF NOT EXISTS voice_start_timestamp DOUBLE PRECISION DEFAULT 0")
+            # Check if column exists using information_schema
+            row = await conn.fetchrow("""
+                SELECT 1 FROM information_schema.columns 
+                WHERE table_name='voice_tracking' AND column_name='voice_start_timestamp'
+            """)
+            if not row:
+                await conn.execute("ALTER TABLE voice_tracking ADD COLUMN voice_start_timestamp DOUBLE PRECISION DEFAULT 0")
         except Exception:
-            # Fallback for older PostgreSQL versions
-            pass
+            # Fallback: try to add anyway (PostgreSQL 9.6+ supports IF NOT EXISTS)
+            try:
+                await conn.execute("ALTER TABLE voice_tracking ADD COLUMN IF NOT EXISTS voice_start_timestamp DOUBLE PRECISION DEFAULT 0")
+            except Exception:
+                pass
 
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS blacklisted_channels (
@@ -539,7 +545,7 @@ EMOJI_TRADE = "<:trade:1515329146803195904>"
 EMOJI_ESPRESSO = "<:espresso:1515329180131262625>"
 EMOJI_FLASH = "<:flash:1515329215216484374>"
 EMOJI_LB = "<:lb:1515329115174076608>"
-EMOJI_COIN = COIN_EMOJI  # updated
+EMOJI_COIN = "<:coin23Photoroom:1534905658766266379>"
 EMOJI_LOTTERY = "<:lottery:1515378161901109381>"
 EMOJI_GHOST = "<:ghost:1515378133967306823>"
 EMOJI_INFO = "<:info:1515378100056100915>"
@@ -733,14 +739,6 @@ async def is_shop_banned(user_id):
         else:
             await conn.execute("UPDATE users SET shop_banned_until = NULL, shop_ban_reason = NULL WHERE user_id = $1", user_id)
             return None
-
-# ---- NEW: Global shop ban check for all economy actions ----
-async def is_shop_banned_global(user_id):
-    """Returns (banned: bool, reason: str or None)."""
-    reason = await is_shop_banned(user_id)
-    if reason:
-        return True, reason
-    return False, None
 
 async def is_economy_banned(user_id):
     async with _db_pool.acquire() as conn:
@@ -1044,8 +1042,18 @@ async def send_temporary_dm(user, embed=None, view=None, duration=None, file=Non
         return False
 
 async def schedule_smuggler_role_removal(member: discord.Member, guild_id: int, expire_at: datetime):
+    # Send warning 10 minutes before expiry
     delay = max(0, (expire_at - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds())
-    await asyncio.sleep(delay)
+    if delay > 600:
+        # Wait until 10 minutes before expiry
+        await asyncio.sleep(delay - 600)
+        try:
+            await member.send("⏳ تنبيه: رتبة المهرب ستنتهي خلال 10 دقائق.\n⏳ Alert: Smuggler role expires in 10 minutes.")
+        except:
+            pass
+        await asyncio.sleep(600)
+    else:
+        await asyncio.sleep(delay)
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT expire_time FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler')", member.id)
         if row:
@@ -1055,6 +1063,10 @@ async def schedule_smuggler_role_removal(member: discord.Member, guild_id: int, 
                 if role and role in member.roles:
                     try:
                         await member.remove_roles(role, reason="Smuggler role expired (45m)")
+                        try:
+                            await member.send("❌ انتهت صلاحية رتبة المهرب.\n❌ Smuggler role has expired.")
+                        except:
+                            pass
                     except Exception as exc:
                         print(f"[ERROR] Smuggler role removal failed: {exc}")
                 await conn.execute("DELETE FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler')", member.id)
@@ -1281,11 +1293,6 @@ class InventoryActionView(discord.ui.View):
             return
         if not await ensure_user_registered(interaction):
             return
-        # Shop ban check
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT flashbang_count FROM users WHERE user_id = $1", self.user_id)
             if not row or row['flashbang_count'] <= 0:
@@ -1302,10 +1309,6 @@ class InventoryActionView(discord.ui.View):
             return
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         # Use shared handler
         await handle_espresso_use(interaction, self.user_id, self.guild_id)
 
@@ -1317,10 +1320,6 @@ class InventoryActionView(discord.ui.View):
         if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT ticket_count FROM users WHERE user_id = $1", self.user_id)
@@ -1338,10 +1337,6 @@ class InventoryActionView(discord.ui.View):
         if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT ghost_count FROM users WHERE user_id = $1", self.user_id)
@@ -1372,10 +1367,6 @@ class EspressoChoiceView(discord.ui.View):
             return
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         selected = select.values[0]
         await interaction.response.defer(ephemeral=True)
         await use_espresso_logic(interaction, self.user_id, self.guild_id, selected)
@@ -1384,7 +1375,6 @@ class EspressoChoiceView(discord.ui.View):
 # ---- Shared espresso handler ----
 async def handle_espresso_use(interaction: discord.Interaction, user_id: int, guild_id: int):
     """Handle espresso usage: check counts, then either use directly or show choice."""
-    # Shop ban already checked before calling
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT espresso_count, espresso_pro_count FROM users WHERE user_id = $1", user_id)
         if not row or (row['espresso_count'] == 0 and row['espresso_pro_count'] == 0):
@@ -1569,15 +1559,6 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
         else:
             await interaction.followup.send(msg, ephemeral=True)
         return
-    # Shop ban check
-    banned, reason = await is_shop_banned_global(user.id)
-    if banned:
-        msg = f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}"
-        if not interaction.response.is_done():
-            await interaction.response.send_message(msg, ephemeral=True)
-        else:
-            await interaction.followup.send(msg, ephemeral=True)
-        return
     async with db_lock:
         async with _db_pool.acquire() as conn:
             # Check target balance
@@ -1680,10 +1661,6 @@ async def text_arrow(ctx, target: discord.Member):
     if econ_ban:
         await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
-    banned, reason = await is_shop_banned_global(user.id)
-    if banned:
-        await ctx.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}")
-        return
     async with db_lock:
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", target.id)
@@ -1779,14 +1756,6 @@ async def apply_time_freeze(interaction: discord.Interaction, target: discord.Me
         else:
             await interaction.followup.send(msg, ephemeral=True)
         return
-    banned, reason = await is_shop_banned_global(user.id)
-    if banned:
-        msg = f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}"
-        if not interaction.response.is_done():
-            await interaction.response.send_message(msg, ephemeral=True)
-        else:
-            await interaction.followup.send(msg, ephemeral=True)
-        return
     async with db_lock:
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT time_freeze_count FROM users WHERE user_id = $1", user.id)
@@ -1870,10 +1839,6 @@ async def text_freeze(ctx, target: discord.Member):
     if econ_ban:
         await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
-    banned, reason = await is_shop_banned_global(user.id)
-    if banned:
-        await ctx.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}")
-        return
     async with db_lock:
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT time_freeze_count FROM users WHERE user_id = $1", user.id)
@@ -1936,10 +1901,6 @@ async def gift_shield(interaction: discord.Interaction, target: discord.Member, 
     if econ_ban:
         await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
         return
-    banned, reason = await is_shop_banned_global(user.id)
-    if banned:
-        await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-        return
     if shield_type == "advanced":
         col = "advanced_shield_count"
         display = "درع متطور / Advanced Shield"
@@ -1996,10 +1957,6 @@ async def text_gift_shield(ctx, target: discord.Member, shield_type: str = "norm
     if econ_ban:
         await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
-    banned, reason = await is_shop_banned_global(user.id)
-    if banned:
-        await ctx.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}")
-        return
     if shield_type == "advanced":
         col = "advanced_shield_count"
         display = "درع متطور / Advanced Shield"
@@ -2039,10 +1996,6 @@ async def slash_buy_kamikaze(interaction: discord.Interaction, quantity: int = 1
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
         await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
-        return
-    banned, reason = await is_shop_banned_global(interaction.user.id)
-    if banned:
-        await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
         return
     if quantity < 1 or quantity > 3:
         await interaction.followup.send("❌ الكمية يجب أن تكون بين 1 و 3!\n❌ Quantity must be between 1 and 3!", ephemeral=True)
@@ -2135,10 +2088,6 @@ async def initiate_trade(interaction: discord.Interaction, target: discord.Membe
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
         await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
-        return
-    banned, reason = await is_shop_banned_global(interaction.user.id)
-    if banned:
-        await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
         return
 
     req_col = resolve_trade_column(requested_item)
@@ -2247,10 +2196,6 @@ class TradeModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         try:
             quantity = int(self.requested_qty_input.value.strip())
@@ -2546,10 +2491,6 @@ async def apply_flash(interaction: discord.Interaction, target: discord.Member):
     if econ_ban:
         await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
         return
-    banned, reason = await is_shop_banned_global(user.id)
-    if banned:
-        await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-        return
 
     async with db_lock:
         async with _db_pool.acquire() as conn:
@@ -2621,12 +2562,6 @@ class FlashbangModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         target_username = self.target_input.value.strip()
         target_member = None
         for m in interaction.guild.members:
@@ -2659,10 +2594,6 @@ async def send_ghost_message(interaction: discord.Interaction, message: str, cha
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
         await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
-        return
-    banned, reason = await is_shop_banned_global(interaction.user.id)
-    if banned:
-        await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
         return
 
     async with db_lock:
@@ -2722,10 +2653,6 @@ class GhostModal(discord.ui.Modal):
         await interaction.response.defer(ephemeral=True)
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         channel = None
         if self.channel_input.value:
             try:
@@ -2751,10 +2678,6 @@ async def transfer_coins(interaction: discord.Interaction, target: discord.Membe
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
         await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
-        return
-    banned, reason_ban = await is_shop_banned_global(interaction.user.id)
-    if banned:
-        await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason_ban}\n⛔ You are banned from shop and economy actions. Reason: {reason_ban}", ephemeral=True)
         return
     if amount <= 0:
         await interaction.followup.send("❌ المبلغ يجب أن يكون موجباً!\n❌ Amount must be positive!", ephemeral=True)
@@ -2821,12 +2744,6 @@ class TransferCoinsModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         try:
             amount = int(self.amount_input.value)
         except ValueError:
@@ -2870,10 +2787,6 @@ class BirthdayGiftModal(discord.ui.Modal):
         econ_ban = await async_is_economy_banned(interaction.user.id)
         if econ_ban:
             await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         try:
             amount = int(self.amount_input.value)
@@ -3216,10 +3129,6 @@ class ShopQuantityModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         try:
             quantity = int(self.qty_input.value.strip())
             if quantity < 1 or quantity > 50:
@@ -3262,8 +3171,8 @@ class ShopDropdown(discord.ui.Select):
                 "time_freeze": f"{EMOJI_CLOCK} Time Freeze",
                 "advanced_shield": "🛡️ Advanced Shield",
                 "smuggle_role": "🕵️ Smuggler Role [45m]",
-                "kamikaze_role": "💣 Kamikaze Role (1 Use)",      # Changed from Permanent
-                "joker_role": "🦹 Joker Role (1 Use)",            # Changed from Permanent
+                "kamikaze_role": "💣 Kamikaze Role (Permanent)",
+                "joker_role": "🦹 Joker Role (Permanent)",
             }.get(item_key, item_key)
             base_price = self.price_cache.get(item_key, 1000)
             discounted, discount_percent = self.discounted_prices.get(item_key, (base_price, 0))
@@ -3331,10 +3240,6 @@ class ConfirmPurchaseView(discord.ui.View):
             return
         await interaction.response.defer(ephemeral=True)
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         self.confirmed = True
         self.stop()
@@ -3426,7 +3331,7 @@ async def record_daily_purchase(user_id, item_type, quantity):
                 last_purchase_date = EXCLUDED.last_purchase_date
         """, user_id, item_type, quantity, today)
 
-# ---- PROCESS SHOP PURCHASE (Fixed for Joker & Kamikaze single-use) ----
+# ---- PROCESS SHOP PURCHASE (Fixed for Joker & Kamikaze permanent) ----
 async def process_shop_purchase_execute(interaction, item, quantity, total_price):
     # total_price already includes discount
     can_purchase, purchased = await async_check_daily_purchase_limit(interaction.user.id, item, quantity)
@@ -3473,14 +3378,14 @@ async def process_shop_purchase_execute(interaction, item, quantity, total_price
                 asyncio.create_task(schedule_smuggler_role_removal(interaction.user, interaction.guild.id, expire_dt))
                 msg = "🕵️ تم شراء رتبة المهرب لمدة 45 دقيقة!\n🕵️ Smuggler role bought for 45 minutes!"
             elif item == "kamikaze_role":
-                await conn.execute("UPDATE users SET kamikaze_uses = kamikaze_uses + 1 WHERE user_id = $2", interaction.user.id)
+                await conn.execute("UPDATE users SET kamikaze_uses = kamikaze_uses + $1 WHERE user_id = $2", quantity, interaction.user.id)
                 try:
                     r = interaction.guild.get_role(ROLE_KAMIKAZE_ID)
                     if r and r not in interaction.user.roles:
                         await interaction.user.add_roles(r)
                 except Exception:
                     pass
-                msg = "💣 تم شراء رتبة المفجّر (استخدام واحد)!\n💣 Kamikaze role bought (1 use)!"
+                msg = "💣 تم شراء رتبة المفجّر (دائمة)!\n💣 Kamikaze role bought (permanent)!"
             elif item == "joker_role":
                 await conn.execute("UPDATE users SET joker_trolls = 1 WHERE user_id = $1", interaction.user.id)
                 try:
@@ -3489,7 +3394,7 @@ async def process_shop_purchase_execute(interaction, item, quantity, total_price
                         await interaction.user.add_roles(r)
                 except Exception:
                     pass
-                msg = "🦹 تم شراء رتبة الجوكر (استخدام واحد)!\n🦹 Joker role bought (1 use)!"
+                msg = "🦹 تم شراء رتبة الجوكر (دائمة، محاولة واحدة)!\n🦹 Joker role bought (permanent, 1 attempt)!"
             elif item == "lucky_arrow":
                 await conn.execute("UPDATE users SET lucky_arrow_count = lucky_arrow_count + $1 WHERE user_id = $2", quantity, interaction.user.id)
                 msg = f"✅ تم شراء {quantity}x {EMOJI_TARGET} Lucky Arrow بنجاح! تم خصم {total_price} {COIN_EMOJI}.\n✅ Successfully bought {quantity}x {EMOJI_TARGET} Lucky Arrow! Deducted {total_price} {COIN_EMOJI}."
@@ -3556,7 +3461,7 @@ class SingleLangInfoModal(discord.ui.Modal):
             await async_set_config_str('info_text_en', self.input.value)
         await interaction.response.send_message("✅ تم حفظ التعديل!\n✅ Edit saved!", ephemeral=True)
 
-# ---- NEW: Single modal for Control Panel INFO (replaces the old specific ones) ----
+# ---- NEW: Single modal for Control Panel INFO ----
 class ControlPanelInfoModal(discord.ui.Modal):
     def __init__(self, initial_ar, initial_en):
         super().__init__(title="تحرير نص لوحة التحكم / Edit Control Panel Text")
@@ -3633,10 +3538,6 @@ class ControlPanelView(discord.ui.View):
             return
         if not await check_commands_channel(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         await interaction.response.defer(ephemeral=True)
         view = ItemsSubMenuView(interaction.user.id, interaction.guild_id)
         embed = discord.Embed(
@@ -3666,10 +3567,6 @@ class ControlPanelView(discord.ui.View):
             return
         if not await check_commands_channel(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         await interaction.response.defer(ephemeral=True)
         items = SHOP_ITEMS_LIST
         price_cache = {}
@@ -3692,10 +3589,6 @@ class ControlPanelView(discord.ui.View):
         if not await ensure_user_registered(interaction):
             return
         if not await check_commands_channel(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
         embed = await async_build_advanced_inventory(interaction.user.id, interaction.guild_id)
@@ -3759,10 +3652,6 @@ class ControlPanelView(discord.ui.View):
         await interaction.response.defer(ephemeral=True)
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         await use_ticket_logic(interaction)
 
     @discord.ui.button(emoji=EMOJI_TRADE, style=discord.ButtonStyle.secondary, custom_id="cp_trade", row=1)
@@ -3771,10 +3660,6 @@ class ControlPanelView(discord.ui.View):
             return
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         await interaction.response.send_modal(TradeModal())
 
     @discord.ui.button(emoji=EMOJI_SEND, style=discord.ButtonStyle.secondary, custom_id="cp_transfer", row=1)
@@ -3782,10 +3667,6 @@ class ControlPanelView(discord.ui.View):
         if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         await interaction.response.send_modal(TransferCoinsModal())
 
@@ -3815,10 +3696,6 @@ class ControlPanelView(discord.ui.View):
         if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         await interaction.response.send_modal(BirthdayGiftModal())
 
@@ -4160,10 +4037,6 @@ class ItemsSubMenuView(discord.ui.View):
             return
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT ghost_count FROM users WHERE user_id = $1", self.user_id)
             if not row or row['ghost_count'] <= 0:
@@ -4179,10 +4052,6 @@ class ItemsSubMenuView(discord.ui.View):
         if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT flashbang_count FROM users WHERE user_id = $1", self.user_id)
@@ -4200,10 +4069,6 @@ class ItemsSubMenuView(discord.ui.View):
             return
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         await interaction.response.defer(ephemeral=True)
         # Use shared handler
         await handle_espresso_use(interaction, self.user_id, self.guild_id)
@@ -4216,10 +4081,6 @@ class ItemsSubMenuView(discord.ui.View):
         if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT lucky_arrow_count FROM users WHERE user_id = $1", self.user_id)
@@ -4238,10 +4099,6 @@ class ItemsSubMenuView(discord.ui.View):
             return
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT time_freeze_count FROM users WHERE user_id = $1", self.user_id)
             if not row or row['time_freeze_count'] <= 0:
@@ -4258,10 +4115,6 @@ class ItemsSubMenuView(discord.ui.View):
         if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
         if not await check_cooldown(interaction.user.id, 'case', 2):
@@ -4409,10 +4262,6 @@ class LuckyArrowTargetModal(discord.ui.Modal):
             return
         if not await ensure_user_registered(interaction):
             return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-            return
         target_name = self.target_input.value.strip()
         target_member = discord.utils.find(
             lambda m: m.name.lower() == target_name.lower() or m.display_name.lower() == target_name.lower(),
@@ -4436,10 +4285,6 @@ class TimeFreezeTargetModal(discord.ui.Modal):
         if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
-            return
-        banned, reason = await is_shop_banned_global(interaction.user.id)
-        if banned:
-            await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
             return
         target_name = self.target_input.value.strip()
         target_member = discord.utils.find(
@@ -4764,7 +4609,7 @@ async def on_member_update(before, after):
                         pass
 
 # ==========================================
-# 6. Background Tasks (expired effects + shop bans + smuggler warnings)
+# 6. Background Tasks (expired effects)
 # ==========================================
 
 @tasks.loop(seconds=10)
@@ -4773,7 +4618,6 @@ async def check_expired_effects():
     try:
         now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
         async with _db_pool.acquire() as conn:
-            # Check for expired active effects
             rows = await conn.fetch("SELECT user_id, guild_id, effect_type, extra_data FROM active_effects WHERE expire_time <= $1", now_dt)
         for user_id, guild_id, effect_type, extra_data in rows:
             guild = BOT.get_guild(guild_id)
@@ -4816,6 +4660,7 @@ async def check_expired_effects():
                         r = guild.get_role(ROLE_SMUGGLER_ID)
                         if r:
                             await member.remove_roles(r)
+                    # Joker and Kamikaze are permanent, so we do NOT remove them here
                     elif effect_type == "frozen":
                         _time_freeze_cache[user_id] = False
                         _time_freeze_cache_time[user_id] = time.time()
@@ -4842,90 +4687,6 @@ async def check_expired_effects():
                 await conn.execute("DELETE FROM joker_targets WHERE user_id = $1", u_id)
     except Exception as e:
         print(f"[check_expired_effects] Error: {e}")
-
-# ---- NEW: Smuggler warning 10 minutes before expiry ----
-@tasks.loop(minutes=1)
-async def smuggler_warning_task():
-    await BOT.wait_until_ready()
-    try:
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        async with _db_pool.acquire() as conn:
-            # Get all active smuggler effects
-            rows = await conn.fetch(
-                "SELECT user_id, guild_id, expire_time, extra_data FROM active_effects WHERE effect_type IN ('smuggler', 'smugpler') AND expire_time > $1",
-                now
-            )
-        for user_id, guild_id, expire_time, extra_data in rows:
-            remaining = (expire_time - now).total_seconds()
-            if remaining < 600 and remaining > 0:  # less than 10 minutes
-                # Check if warning already sent
-                try:
-                    data = json.loads(extra_data) if extra_data else {}
-                    if data.get('warning_sent'):
-                        continue
-                except:
-                    data = {}
-                # Send DM
-                guild = BOT.get_guild(guild_id)
-                if guild:
-                    member = guild.get_member(user_id)
-                    if member:
-                        try:
-                            embed = discord.Embed(
-                                title="⏳ تنبيه: رتبة المهرب ستنتهي قريباً / Warning: Smuggler Role Expiring Soon",
-                                description=f"⏳ رتبة The Smuggler ستنتهي خلال 10 دقائق.\n⏳ Your Smuggler role will expire in 10 minutes.",
-                                color=discord.Color.orange()
-                            )
-                            await member.send(embed=embed)
-                            # Mark warning as sent
-                            data['warning_sent'] = True
-                            new_extra = json.dumps(data)
-                            async with _db_pool.acquire() as conn:
-                                await conn.execute(
-                                    "UPDATE active_effects SET extra_data = $1 WHERE user_id = $2 AND effect_type IN ('smuggler', 'smugpler')",
-                                    new_extra, user_id
-                                )
-                        except discord.Forbidden:
-                            pass
-                        except Exception as e:
-                            print(f"[Smuggler Warning] Failed to send DM to {user_id}: {e}")
-    except Exception as e:
-        print(f"[Smuggler Warning] Error: {e}")
-
-# ---- NEW: Shop ban expiry task ----
-@tasks.loop(minutes=1)
-async def check_expired_shop_bans():
-    await BOT.wait_until_ready()
-    try:
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        async with _db_pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT user_id, shop_ban_reason FROM users WHERE shop_banned_until IS NOT NULL AND shop_banned_until <= $1",
-                now
-            )
-        for user_id, reason in rows:
-            # Clear the ban
-            async with _db_pool.acquire() as conn:
-                await conn.execute(
-                    "UPDATE users SET shop_banned_until = NULL, shop_ban_reason = NULL WHERE user_id = $1",
-                    user_id
-                )
-            # Send DM
-            try:
-                user = await BOT.fetch_user(user_id)
-                if user:
-                    embed = discord.Embed(
-                        title="✅ تم رفع الحظر عن المتجر / Shop Ban Lifted",
-                        description=f"✅ تم رفع الحظر عن المتجر والأوامر الاقتصادية.\n✅ Your shop ban and economy restrictions have been lifted.",
-                        color=discord.Color.green()
-                    )
-                    await user.send(embed=embed)
-            except discord.Forbidden:
-                pass
-            except Exception as e:
-                print(f"[Shop Ban Expiry] Failed to send DM to {user_id}: {e}")
-    except Exception as e:
-        print(f"[check_expired_shop_bans] Error: {e}")
 
 # ==========================================
 # 7. Voice Rewards Engine (FIXED with voice_start_timestamp)
@@ -4983,7 +4744,7 @@ async def voice_rewards_engine():
 # 8. Command logic for roles (smuggle, kamikaze, joker) - Bilingual
 # ==========================================
 
-# ---- FIXED: smuggle_buy with db_lock ----
+# ---- FIXED: smuggle_buy with db_lock and shop ban check ----
 @BOT.command(name="smuggle-buy")
 async def smuggle_buy(ctx, *, item_name: str):
     if ctx.channel.id != SMUGGLER_CHANNEL_ID:
@@ -5000,9 +4761,10 @@ async def smuggle_buy(ctx, *, item_name: str):
     if econ_ban:
         await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
-    banned, reason = await is_shop_banned_global(ctx.author.id)
-    if banned:
-        await ctx.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}")
+    # Check shop ban
+    shop_ban = await async_is_shop_banned(ctx.author.id)
+    if shop_ban:
+        await ctx.send(f"❌ أنت محظور مؤقتاً من استخدام المتجر! السبب: {shop_ban}\n❌ You are temporarily banned from using the shop! Reason: {shop_ban}")
         return
     item = item_name.lower().strip()
     valid_items = ["flashbang", "shield", "espresso", "ticket", "ghost", "espresso pro", "lucky arrow", "time freeze", "advanced shield"]
@@ -5035,7 +4797,7 @@ async def smuggle_buy(ctx, *, item_name: str):
     await ctx.send(f"🕵️‍♂️ تم شراء {item} بـ {discounted_price} {COIN_EMOJI}!\n🕵️‍♂️ Bought {item} for {discounted_price} {COIN_EMOJI}!")
     await update_daily_task_progress(ctx.author.id, "shop", 1)
 
-# ---- FIXED: smuggle_sell with db_lock ----
+# ---- FIXED: smuggle_sell with db_lock and shop ban check ----
 @BOT.command(name="smuggle-sell")
 async def smuggle_sell(ctx, *, item_name: str):
     if ctx.channel.id != SMUGGLER_CHANNEL_ID:
@@ -5052,9 +4814,10 @@ async def smuggle_sell(ctx, *, item_name: str):
     if econ_ban:
         await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
-    banned, reason = await is_shop_banned_global(ctx.author.id)
-    if banned:
-        await ctx.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}")
+    # Check shop ban
+    shop_ban = await async_is_shop_banned(ctx.author.id)
+    if shop_ban:
+        await ctx.send(f"❌ أنت محظور مؤقتاً من استخدام المتجر! السبب: {shop_ban}\n❌ You are temporarily banned from using the shop! Reason: {shop_ban}")
         return
     item = item_name.lower().strip()
     valid_items = ["flashbang", "shield", "espresso", "ticket", "ghost", "espresso pro", "lucky arrow", "time freeze", "advanced shield"]
@@ -5094,10 +4857,6 @@ async def explode_cmd(ctx):
     if econ_ban:
         await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
-    banned, reason = await is_shop_banned_global(ctx.author.id)
-    if banned:
-        await ctx.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}")
-        return
     await explode_logic(ctx.author, ctx.guild, ctx.send)
 
 @BOT.tree.command(name="explode", description="تفجير الغرفة الصوتية (حصري لرتبة Bomber) / Explode the voice channel (Bomber role required)")
@@ -5111,10 +4870,6 @@ async def slash_explode(interaction: discord.Interaction):
     if econ_ban:
         await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
         return
-    banned, reason = await is_shop_banned_global(interaction.user.id)
-    if banned:
-        await interaction.followup.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-        return
     await explode_logic(interaction.user, interaction.guild, interaction.followup.send)
 
 async def explode_logic(user, guild, send_func):
@@ -5127,34 +4882,20 @@ async def explode_logic(user, guild, send_func):
         uses = row['kamikaze_uses'] if row else 0
         if uses <= 0:
             await send_func("❌ نفذت صلاحية التفجير!\n❌ No explosion uses left!")
+            # Remove role if uses are zero
+            if role and role in user.roles:
+                try:
+                    await user.remove_roles(role, reason="Kamikaze uses exhausted")
+                    await send_func("🔄 تم إزالة رتبة المفجّر لانتهاء الاستخدامات.\n🔄 Kamikaze role removed because uses are exhausted.")
+                except:
+                    pass
             return
         if not user.voice or not user.voice.channel:
             await send_func("❌ يجب أن تكون في غرفة صوتية!\n❌ You must be in a voice channel!")
             return
         voice_channel = user.voice.channel
         members_to_kick = list(voice_channel.members)
-        # Decrement uses
         await conn.execute("UPDATE users SET kamikaze_uses = GREATEST(0, kamikaze_uses - 1) WHERE user_id = $1", user.id)
-        # Check if uses become 0 -> remove role
-        row2 = await conn.fetchrow("SELECT kamikaze_uses FROM users WHERE user_id = $1", user.id)
-        if row2 and row2['kamikaze_uses'] == 0:
-            # Remove role
-            kamikaze_role = guild.get_role(ROLE_KAMIKAZE_ID)
-            if kamikaze_role and kamikaze_role in user.roles:
-                try:
-                    await user.remove_roles(kamikaze_role, reason="Kamikaze uses exhausted (single use)")
-                    # Send DM
-                    try:
-                        embed = discord.Embed(
-                            title="💥 تم استهلاك رتبة Kamikaze / Kamikaze Role Consumed",
-                            description="💥 لقد استخدمت رتبة Kamikaze واستنفذت استخدامها الوحيد. تم إزالة الرتبة.\n💥 You have used your Kamikaze role; its single use is consumed. The role has been removed.",
-                            color=discord.Color.red()
-                        )
-                        await user.send(embed=embed)
-                    except:
-                        pass
-                except Exception as e:
-                    print(f"[Kamikaze] Failed to remove role: {e}")
     await send_func("⚠️ سيتم التفجير خلال 5 ثواني...\n⚠️ Explosion in 5 seconds...")
     await asyncio.sleep(5)
     await send_func(f"💥 **انفجار في الغرفة الصوتية {voice_channel.name}!**\n💥 **Explosion in {voice_channel.name}!**")
@@ -5164,6 +4905,16 @@ async def explode_logic(user, guild, send_func):
         except:
             pass
     await async_log_action(user.id, "KAMIKAZE_EXPLODE", f"فجر الغرفة {voice_channel.name}")
+    # After explosion, check if uses became 0 and remove role
+    async with _db_pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT kamikaze_uses FROM users WHERE user_id = $1", user.id)
+        if row and row['kamikaze_uses'] == 0:
+            if role and role in user.roles:
+                try:
+                    await user.remove_roles(role, reason="Kamikaze uses exhausted after explosion")
+                    await send_func("🔄 تم إزالة رتبة المفجّر لانتهاء الاستخدامات.\n🔄 Kamikaze role removed because uses are exhausted.")
+                except:
+                    pass
 
 def set_item_price(item_name: str, new_price: int):
     async def _set():
@@ -5191,15 +4942,18 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
     if econ_ban:
         await reply(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
-    banned, reason = await is_shop_banned_global(actor.id)
-    if banned:
-        await reply(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}")
-        return
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow("SELECT joker_trolls FROM users WHERE user_id = $1", actor.id)
         trolls_left = row['joker_trolls'] if row else 0
         if trolls_left <= 0:
             await reply("❌ لقد استهلكت جميع المحاولات!\n❌ You've used all your attempts!")
+            # Remove role if attempts are zero
+            if role and role in actor.roles:
+                try:
+                    await actor.remove_roles(role, reason="Joker attempts exhausted")
+                    await reply("🔄 تم إزالة رتبة الجوكر لانتهاء المحاولات.\n🔄 Joker role removed because attempts are exhausted.")
+                except:
+                    pass
             return
         row = await conn.fetchrow("SELECT shield_count, advanced_shield_count FROM users WHERE user_id = $1", member.id)
         shield_count = row['shield_count'] if row else 0
@@ -5221,29 +4975,18 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (user_id) DO UPDATE SET guild_id = EXCLUDED.guild_id, trolled_name = EXCLUDED.trolled_name, expire_time = EXCLUDED.expire_time
             """, member.id, actor.guild.id, troll_nick, expire_dt)
-            # Decrement trolls
             await conn.execute("UPDATE users SET joker_trolls = joker_trolls - 1 WHERE user_id = $1", actor.id)
-            # Check if trolls become 0 -> remove role
-            row2 = await conn.fetchrow("SELECT joker_trolls FROM users WHERE user_id = $1", actor.id)
-            if row2 and row2['joker_trolls'] == 0:
-                joker_role = actor.guild.get_role(ROLE_JOKER_ID)
-                if joker_role and joker_role in actor.roles:
-                    try:
-                        await actor.remove_roles(joker_role, reason="Joker attempts exhausted (single use)")
-                        # Send DM
-                        try:
-                            embed = discord.Embed(
-                                title="🃏 تم استهلاك رتبة Joker / Joker Role Consumed",
-                                description="🃏 لقد استخدمت رتبة Joker واستنفذت استخدامها الوحيد. تم إزالة الرتبة.\n🃏 You have used your Joker role; its single use is consumed. The role has been removed.",
-                                color=discord.Color.red()
-                            )
-                            await actor.send(embed=embed)
-                        except:
-                            pass
-                    except Exception as e:
-                        print(f"[Joker] Failed to remove role: {e}")
-            public_msg = await reply(f"🤡 تم تغيير اسم {member.mention} إلى **{troll_nick}**! متبقي: {trolls_left-1} محاولات.\n🤡 Changed {member.mention}'s name to **{troll_nick}**! Remaining: {trolls_left-1} attempts.")
+            trolls_left -= 1
+            public_msg = await reply(f"🤡 تم تغيير اسم {member.mention} إلى **{troll_nick}**! متبقي: {trolls_left} محاولات.\n🤡 Changed {member.mention}'s name to **{troll_nick}**! Remaining: {trolls_left} attempts.")
             asyncio.create_task(schedule_delete(public_msg, 5))
+            # After using one attempt, check if attempts reached 0 and remove role
+            if trolls_left == 0:
+                if role and role in actor.roles:
+                    try:
+                        await actor.remove_roles(role, reason="Joker attempts exhausted")
+                        await reply("🔄 تم إزالة رتبة الجوكر لانتهاء المحاولات.\n🔄 Joker role removed because attempts are exhausted.")
+                    except:
+                        pass
             await async_log_action(actor.id, "JOKER_TROLL", f"تغيير اسم {member.name} إلى {troll_nick}")
             try:
                 timestamp = int(expire_dt.timestamp())
@@ -5283,10 +5026,6 @@ async def slash_troll_cmd(interaction: discord.Interaction, member: discord.Memb
 async def inventory_cmd(ctx):
     if not await user_exists(ctx.author.id):
         await ctx.send("⚠️ يجب عليك التفاعل مع البوت أولًا حتى يتم تسجيل حسابك قبل استخدام هذه الميزة.\n⚠️ You must interact with the bot first for your account to be registered.")
-        return
-    banned, reason = await is_shop_banned_global(ctx.author.id)
-    if banned:
-        await ctx.send(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}")
         return
     embed = await async_build_advanced_inventory(ctx.author.id, ctx.guild.id)
     view = InventoryActionView(ctx.author.id, ctx.guild.id, "ar")
@@ -5374,10 +5113,6 @@ async def slash_espresso(interaction: discord.Interaction, type: app_commands.Ch
     if econ_ban:
         await interaction.response.send_message(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
         return
-    banned, reason = await is_shop_banned_global(interaction.user.id)
-    if banned:
-        await interaction.response.send_message(f"⛔ أنت محظور من استخدام المتجر والأوامر الاقتصادية. السبب: {reason}\n⛔ You are banned from shop and economy actions. Reason: {reason}", ephemeral=True)
-        return
     if type:
         # User specified a type, use it directly
         await interaction.response.defer(ephemeral=True)
@@ -5401,8 +5136,8 @@ async def slash_blz_transfer(interaction: discord.Interaction, target: discord.M
     await interaction.response.defer(ephemeral=True)
     await transfer_coins(interaction, target, amount, reason)
 
-# ---- NEW: edit control panel text command ----
-@BOT.tree.command(name="edit-cp-text", description="تحرير نص لوحة التحكم (Admin only) / Edit control panel text (Admin only)")
+# ---- NEW Admin command for editing CP text (replaces multiple) ----
+@BOT.tree.command(name="edit-cp-text", description="تحرير نص لوحة التحكم الرئيسية (Admin only) / Edit main Control Panel text (Admin only)")
 @app_commands.default_permissions(administrator=True)
 async def edit_cp_text(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
@@ -5412,24 +5147,19 @@ async def edit_cp_text(interaction: discord.Interaction):
     modal = ControlPanelInfoModal(current_ar, current_en)
     await interaction.response.send_modal(modal)
 
-# ---- NEW Admin commands for info editing ----
-@BOT.tree.command(name="edit-info-ar", description="تعديل النص العربي لقسم INFO للمستخدمين (Admin only) / Edit the Arabic user INFO text (Admin only)")
+# ---- NEW: Admin command to force sync slash commands ----
+@BOT.tree.command(name="sync-commands", description="إعادة مزامنة الأوامر السلاكش يدوياً (Admin only) / Manually sync slash commands (Admin only)")
 @app_commands.default_permissions(administrator=True)
-async def edit_info_ar(interaction: discord.Interaction):
+async def sync_commands(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
-    current = await async_get_config_str('info_text_ar')
-    modal = SingleLangInfoModal('ar', current)
-    await interaction.response.send_modal(modal)
-
-@BOT.tree.command(name="edit-info-en", description="تعديل النص الإنجليزي لقسم INFO للمستخدمين (Admin only) / Edit the English user INFO text (Admin only)")
-@app_commands.default_permissions(administrator=True)
-async def edit_info_en(interaction: discord.Interaction):
-    if not await is_admin_interaction(interaction):
-        return
-    current = await async_get_config_str('info_text_en')
-    modal = SingleLangInfoModal('en', current)
-    await interaction.response.send_modal(modal)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        synced = await BOT.tree.sync()
+        await interaction.followup.send(f"✅ تمت المزامنة بنجاح! تم مزامنة {len(synced)} أمراً.\n✅ Sync successful! Synced {len(synced)} commands.", ephemeral=True)
+        await async_log_action(interaction.user.id, "SYNC_COMMANDS", f"Manually synced {len(synced)} commands")
+    except Exception as e:
+        await interaction.followup.send(f"❌ فشلت المزامنة: {e}\n❌ Sync failed: {e}", ephemeral=True)
 
 # ---- NEW: Lucky Box price command ----
 @BOT.tree.command(name="lucky-box-price", description="تعديل سعر صندوق الحظ (Admin only) / Set Lucky Box price (Admin only)")
@@ -5510,17 +5240,6 @@ async def uncle_samson(interaction: discord.Interaction):
     await interaction.response.send_modal(modal)
 
 # ---- Existing admin commands with choices (bilingual) ----
-@BOT.tree.command(name="edit-panel", description="تغيير نص لوحة التحكم (Admin only) / Edit control panel text (Admin only)")
-@app_commands.default_permissions(administrator=True)
-@commands.has_permissions(administrator=True)
-async def edit_panel(interaction: discord.Interaction):
-    if not await is_admin_interaction(interaction):
-        return
-    current_ar = await async_get_config_str('info_text_ar')
-    current_en = await async_get_config_str('info_text_en')
-    modal = EditPanelModal(current_ar, current_en)
-    await interaction.response.send_modal(modal)
-
 @BOT.tree.command(name="edit-bday-image", description="تغيير صورة هدية عيد الميلاد (Admin only) / Change birthday gift image (Admin only)")
 @app_commands.default_permissions(administrator=True)
 @commands.has_permissions(administrator=True)
@@ -5699,7 +5418,8 @@ async def setup_hub(ctx):
         description += cp_ar + "\n\n"
     if cp_en:
         description += cp_en + "\n\n"
-    # No fallback hardcoded text – admin must set via /edit-cp-text
+    if not description:
+        description = "# 🛒 **متجر العملات | Coins Shop**\n*استخدم الأزرار أدناه للتفاعل:\n*Use the buttons below to interact:"
     embed = discord.Embed(description=description, color=discord.Color.from_str("#595959"))
     if embed_url:
         embed.set_image(url=embed_url)
@@ -5771,11 +5491,6 @@ async def _show_profile_helper(interaction: discord.Interaction, member: discord
 @BOT.tree.command(name="user-profile", description="عرض الملف الاقتصادي / View economic profile")
 @app_commands.default_permissions(administrator=True)
 async def slash_user_profile(interaction: discord.Interaction, member: discord.Member = None):
-    await _show_profile_helper(interaction, member)
-
-@BOT.tree.command(name="profile", description="عرض الملف الاقتصادي / View economic profile")
-@app_commands.default_permissions(administrator=True)
-async def slash_profile(interaction: discord.Interaction, member: discord.Member = None):
     await _show_profile_helper(interaction, member)
 
 # --- GIVE/TAKE ITEM (FIXED WITH MAPPING) ---
@@ -6044,7 +5759,7 @@ async def unban_economy(ctx, member: discord.Member):
         await conn.execute("UPDATE users SET economy_banned_until = NULL, economy_ban_reason = NULL WHERE user_id = $1", member.id)
     await ctx.send(f"✅ تم رفع الحظر عن {member.mention}.\n✅ Unbanned {member.mention}.")
 
-# ---- FIXED: admin-ban-shop with DM ----
+# ---- FIXED: admin-ban-shop using datetime object ----
 @BOT.tree.command(name="admin-ban-shop", description="منع عضو من المتجر (Admin only) / Ban member from shop (Admin only)")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
@@ -6062,7 +5777,7 @@ async def slash_ban_shop(interaction: discord.Interaction, member: discord.Membe
     await async_log_action(interaction.user.id, "ADMIN_SHOP_BAN", f"منع {member.name} من المتجر")
     try:
         embed = discord.Embed(
-            title="⛔ تم حظر المتجر / Shop Ban",
+            title="⚠️ منع من المتجر / Shop Ban",
             description=f"المدة: {duration_hours} ساعة\nالسبب: {reason}\nDuration: {duration_hours} hours\nReason: {reason}",
             color=discord.Color.red()
         )
@@ -6079,16 +5794,6 @@ async def slash_unban_shop(interaction: discord.Interaction, member: discord.Mem
     async with _db_pool.acquire() as conn:
         await conn.execute("UPDATE users SET shop_banned_until = NULL, shop_ban_reason = NULL WHERE user_id = $1", member.id)
     await interaction.response.send_message(f"✅ تم إلغاء منع {member.mention} من المتجر!\n✅ Unbanned {member.mention} from shop!", ephemeral=True)
-    # Send DM
-    try:
-        embed = discord.Embed(
-            title="✅ تم رفع الحظر عن المتجر / Shop Ban Lifted",
-            description=f"✅ تم رفع الحظر عن المتجر والأوامر الاقتصادية.\n✅ Your shop ban and economy restrictions have been lifted.",
-            color=discord.Color.green()
-        )
-        await member.send(embed=embed)
-    except:
-        pass
 
 @BOT.command(name="blacklist-channel")
 @commands.has_permissions(administrator=True)
@@ -6206,6 +5911,13 @@ async def slash_wipe_user(interaction: discord.Interaction, user_id: int):
                           joker_trolls = 0, lucky_arrow_count = 0, time_freeze_count = 0, 
                           advanced_shield_count = 0, espresso_pro_count = 0 
                           WHERE user_id = $1""", user_id)
+    # Try to send a DM to the user if they are in the guild
+    try:
+        user = await BOT.fetch_user(user_id)
+        if user:
+            await user.send(f"🔒 تم مسح جميع بياناتك الاقتصادية بواسطة المدير.\n🔒 Your economic data has been wiped by an admin.")
+    except:
+        pass
     await interaction.response.send_message(f"✅ تم مسح بيانات المستخدم ذو المعرف `{user_id}`!\n✅ Wiped data for user ID `{user_id}`!", ephemeral=True)
     await async_log_action(interaction.user.id, "ADMIN_WIPE_USER", f"مسح بيانات المستخدم {user_id}")
 
@@ -6319,7 +6031,8 @@ async def recreate_hub(channel):
         description += cp_ar + "\n\n"
     if cp_en:
         description += cp_en + "\n\n"
-    # No hardcoded fallback – admin must set text via /edit-cp-text
+    if not description:
+        description = "# 🛒 **متجر العملات | Coins Shop**\n*استخدم الأزرار أدناه للتفاعل:\n*Use the buttons below to interact:"
     embed = discord.Embed(description=description, color=discord.Color.from_str("#595959"))
     if embed_url:
         embed.set_image(url=embed_url)
@@ -6367,8 +6080,6 @@ async def on_ready():
                     await recreate_hub(channel)
     voice_rewards_engine.start()
     check_expired_effects.start()
-    smuggler_warning_task.start()
-    check_expired_shop_bans.start()
     check_hub_recovery.start()
     async def init_daily_offer():
         try:
@@ -6378,12 +6089,21 @@ async def on_ready():
         except Exception as e:
             print(f"[Startup] Failed to init discount cycle: {e}")
     asyncio.create_task(init_daily_offer())
-    try:
-        synced = await BOT.tree.sync()
-        print(f"📡 Successfully Synced {len(synced)} Slash Commands.")
-    except Exception as e:
-        print(f"❌ Failed to sync commands: {e}")
-    print("------ System Engines Active v9.2 (PostgreSQL, Async, Bilingual UI, Persistent Hub, Discount Engine, Global Shop Ban, Kamikaze/Joker 1-Use, Smuggler Warning, Fixed Interactions) ------")
+    # ---- FIXED: Command sync with retry logic ----
+    max_retries = 5
+    retry_delay = 5
+    for attempt in range(1, max_retries + 1):
+        try:
+            synced = await BOT.tree.sync()
+            print(f"📡 Successfully Synced {len(synced)} Slash Commands (attempt {attempt}).")
+            break
+        except Exception as e:
+            print(f"❌ Failed to sync commands (attempt {attempt}): {e}")
+            if attempt < max_retries:
+                await asyncio.sleep(retry_delay * attempt)  # exponential backoff
+            else:
+                print("❌ Command sync failed after all retries.")
+    print("------ System Engines Active v9.2 (PostgreSQL, Async, Optimized, Bilingual UI, Persistent Hub, Discount Engine, Fixed Voice Tracking, Uncle Samson redesign, Sync retry) ------")
 
 # ==========================================
 # END OF FILE
