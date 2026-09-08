@@ -66,8 +66,9 @@ _db_pool: Pool = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-COIN_EMOJI = "<:coin23Photoroom:1534905658766266379>"
-DISCOUNT_EMOJI = "<:6188700:1546291332350353428>"
+# Updated with correct emoji IDs
+COIN_EMOJI = "<:coin23Photoroom:1540370327199031366>"
+DISCOUNT_EMOJI = "<:6188700:1546955932339015700>"
 
 async def init_db_pool():
     global _db_pool
@@ -545,7 +546,7 @@ EMOJI_TRADE = "<:trade:1515329146803195904>"
 EMOJI_ESPRESSO = "<:espresso:1515329180131262625>"
 EMOJI_FLASH = "<:flash:1515329215216484374>"
 EMOJI_LB = "<:lb:1515329115174076608>"
-EMOJI_COIN = "<:coin23Photoroom:1534905658766266379>"
+EMOJI_COIN = "<:coin23Photoroom:1540370327199031366>"
 EMOJI_LOTTERY = "<:lottery:1515378161901109381>"
 EMOJI_GHOST = "<:ghost:1515378133967306823>"
 EMOJI_INFO = "<:info:1515378100056100915>"
@@ -1289,8 +1290,7 @@ class InventoryActionView(discord.ui.View):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
             return
-        if not await check_commands_channel(interaction):
-            return
+        # Channel restriction removed for buttons as well
         if not await ensure_user_registered(interaction):
             return
         async with _db_pool.acquire() as conn:
@@ -1305,8 +1305,6 @@ class InventoryActionView(discord.ui.View):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
             return
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         # Use shared handler
@@ -1316,8 +1314,6 @@ class InventoryActionView(discord.ui.View):
     async def ticket_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
-            return
-        if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
             return
@@ -1333,8 +1329,6 @@ class InventoryActionView(discord.ui.View):
     async def ghost_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
-            return
-        if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
             return
@@ -1362,8 +1356,6 @@ class EspressoChoiceView(discord.ui.View):
     async def espresso_select(self, interaction: discord.Interaction, select: discord.ui.Select):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
-            return
-        if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
             return
@@ -1455,27 +1447,8 @@ async def set_commands_channel(channel_id):
     await set_config_int('commands_channel', channel_id)
 
 async def check_commands_channel(interaction: discord.Interaction) -> bool:
-    """Check if the interaction is in the allowed commands channel.
-    Administrators are exempt from this restriction.
-    """
-    # Administrators are always allowed
-    if interaction.user.guild_permissions.administrator:
-        return True
-
-    allowed_channel = await get_commands_channel()
-    if allowed_channel is None:
-        return True  # No restriction set
-
-    if interaction.channel_id == allowed_channel:
-        return True
-
-    # Not allowed: send ephemeral error (bilingual)
-    msg = "⛔ هذا الأمر مسموح به فقط في قناة الأوامر المخصصة.\nPlease use this command in the designated commands channel."
-    if not interaction.response.is_done():
-        await interaction.response.send_message(msg, ephemeral=True)
-    else:
-        await interaction.followup.send(msg, ephemeral=True)
-    return False
+    # Command channel restriction removed - all channels allowed
+    return True
 
 async def use_ticket_logic(interaction):
     if not await ensure_user_registered(interaction):
@@ -1638,8 +1611,6 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
 async def slash_arrow(interaction: discord.Interaction, target: discord.Member):
     # Always defer first after validation, then call shared logic
     if not await ensure_user_registered(interaction):
-        return
-    if not await check_commands_channel(interaction):
         return
     await interaction.response.defer(ephemeral=False)
     await use_lucky_arrow(interaction, target)
@@ -1820,8 +1791,6 @@ async def slash_freeze(interaction: discord.Interaction, target: discord.Member)
     # Validate first, defer, then call logic
     if not await ensure_user_registered(interaction):
         return
-    if not await check_commands_channel(interaction):
-        return
     await interaction.response.defer(ephemeral=False)
     await apply_time_freeze(interaction, target)
 
@@ -1936,8 +1905,6 @@ async def gift_shield(interaction: discord.Interaction, target: discord.Member, 
 async def slash_gift_shield(interaction: discord.Interaction, target: discord.Member, shield_type: app_commands.Choice[str] = None):
     # Validate, defer, then call logic
     if not await ensure_user_registered(interaction):
-        return
-    if not await check_commands_channel(interaction):
         return
     await interaction.response.defer(ephemeral=False)
     shield_type_value = shield_type.value if shield_type else "normal"
@@ -3536,8 +3503,6 @@ class ControlPanelView(discord.ui.View):
         clear_user_ephemeral(interaction.user.id)
         if not await ensure_user_registered(interaction):
             return
-        if not await check_commands_channel(interaction):
-            return
         await interaction.response.defer(ephemeral=True)
         view = ItemsSubMenuView(interaction.user.id, interaction.guild_id)
         embed = discord.Embed(
@@ -3565,8 +3530,6 @@ class ControlPanelView(discord.ui.View):
         clear_user_ephemeral(interaction.user.id)
         if not await ensure_user_registered(interaction):
             return
-        if not await check_commands_channel(interaction):
-            return
         await interaction.response.defer(ephemeral=True)
         items = SHOP_ITEMS_LIST
         price_cache = {}
@@ -3588,8 +3551,6 @@ class ControlPanelView(discord.ui.View):
         clear_user_ephemeral(interaction.user.id)
         if not await ensure_user_registered(interaction):
             return
-        if not await check_commands_channel(interaction):
-            return
         await interaction.response.defer(ephemeral=True)
         embed = await async_build_advanced_inventory(interaction.user.id, interaction.guild_id)
         view = InventoryActionView(interaction.user.id, interaction.guild_id, "ar")
@@ -3603,8 +3564,6 @@ class ControlPanelView(discord.ui.View):
     async def bal_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         clear_user_ephemeral(interaction.user.id)
         if not await ensure_user_registered(interaction):
-            return
-        if not await check_commands_channel(interaction):
             return
         await interaction.response.defer(ephemeral=True)
         async with _db_pool.acquire() as conn:
@@ -3647,8 +3606,6 @@ class ControlPanelView(discord.ui.View):
 
     @discord.ui.button(emoji=EMOJI_LOTTERY, style=discord.ButtonStyle.secondary, custom_id="cp_use_ticket", row=1)
     async def use_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_commands_channel(interaction):
-            return
         await interaction.response.defer(ephemeral=True)
         if not await ensure_user_registered(interaction):
             return
@@ -3656,16 +3613,12 @@ class ControlPanelView(discord.ui.View):
 
     @discord.ui.button(emoji=EMOJI_TRADE, style=discord.ButtonStyle.secondary, custom_id="cp_trade", row=1)
     async def trade_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         await interaction.response.send_modal(TradeModal())
 
     @discord.ui.button(emoji=EMOJI_SEND, style=discord.ButtonStyle.secondary, custom_id="cp_transfer", row=1)
     async def transfer_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         await interaction.response.send_modal(TransferCoinsModal())
@@ -3673,8 +3626,6 @@ class ControlPanelView(discord.ui.View):
     @discord.ui.button(emoji=EMOJI_LB, style=discord.ButtonStyle.secondary, custom_id="cp_lb", row=1)
     async def lb_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await ensure_user_registered(interaction):
-            return
-        if not await check_commands_channel(interaction):
             return
         await interaction.response.defer(ephemeral=True)
         async with _db_pool.acquire() as conn:
@@ -3693,16 +3644,12 @@ class ControlPanelView(discord.ui.View):
 
     @discord.ui.button(emoji=EMOJI_GIFT, style=discord.ButtonStyle.secondary, custom_id="cp_bday", row=2)
     async def bday_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         await interaction.response.send_modal(BirthdayGiftModal())
 
     @discord.ui.button(emoji=EMOJI_CALENDAR, style=discord.ButtonStyle.secondary, custom_id="cp_daily_tasks", row=2)
     async def daily_tasks_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         await interaction.response.defer(ephemeral=True)
@@ -3806,8 +3753,6 @@ class ControlPanelView(discord.ui.View):
     @discord.ui.button(emoji=EMOJI_INFO, style=discord.ButtonStyle.secondary, custom_id="cp_info_manual", row=2)
     async def info_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await ensure_user_registered(interaction):
-            return
-        if not await check_commands_channel(interaction):
             return
         # Removed language selection prompt; directly show view
         view = InfoExplanationView()
@@ -4033,8 +3978,6 @@ class ItemsSubMenuView(discord.ui.View):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
             return
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         async with _db_pool.acquire() as conn:
@@ -4048,8 +3991,6 @@ class ItemsSubMenuView(discord.ui.View):
     async def flash_sub_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
-            return
-        if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
             return
@@ -4065,8 +4006,6 @@ class ItemsSubMenuView(discord.ui.View):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
             return
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         await interaction.response.defer(ephemeral=True)
@@ -4077,8 +4016,6 @@ class ItemsSubMenuView(discord.ui.View):
     async def lucky_arrow_sub_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
-            return
-        if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
             return
@@ -4095,8 +4032,6 @@ class ItemsSubMenuView(discord.ui.View):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
             return
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         async with _db_pool.acquire() as conn:
@@ -4111,8 +4046,6 @@ class ItemsSubMenuView(discord.ui.View):
     async def lucky_box_sub_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True)
-            return
-        if not await check_commands_channel(interaction):
             return
         if not await ensure_user_registered(interaction):
             return
@@ -4258,8 +4191,6 @@ class LuckyArrowTargetModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         target_name = self.target_input.value.strip()
@@ -4282,8 +4213,6 @@ class TimeFreezeTargetModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        if not await check_commands_channel(interaction):
-            return
         if not await ensure_user_registered(interaction):
             return
         target_name = self.target_input.value.strip()
@@ -4864,8 +4793,6 @@ async def slash_explode(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     if not await ensure_user_registered(interaction):
         return
-    if not await check_commands_channel(interaction):
-        return
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
         await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
@@ -5016,8 +4943,6 @@ async def slash_troll_cmd(interaction: discord.Interaction, member: discord.Memb
     # Validate, defer, then call logic
     if not await ensure_user_registered(interaction):
         return
-    if not await check_commands_channel(interaction):
-        return
     await interaction.response.defer(ephemeral=True)
     await perform_joker_troll(interaction.user, member, new_funny_name.strip(), interaction.followup.send)
 
@@ -5068,8 +4993,6 @@ async def slash_commands_channel(interaction: discord.Interaction, channel: disc
 async def slash_trade(interaction: discord.Interaction, target: discord.Member, requested_item: str, quantity: int, offer: str):
     if not await ensure_user_registered(interaction):
         return
-    if not await check_commands_channel(interaction):
-        return
     await interaction.response.defer(ephemeral=True)
     await initiate_trade(interaction, target, requested_item, quantity, offer)
 
@@ -5077,8 +5000,6 @@ async def slash_trade(interaction: discord.Interaction, target: discord.Member, 
 @app_commands.describe(target="العضو المستهدف / Target member")
 async def slash_flash(interaction: discord.Interaction, target: discord.Member):
     if not await ensure_user_registered(interaction):
-        return
-    if not await check_commands_channel(interaction):
         return
     await interaction.response.defer(ephemeral=True)
     await apply_flash(interaction, target)
@@ -5093,8 +5014,6 @@ async def slash_ghost(interaction: discord.Interaction, message: str, channel: d
     # Defer first, then call logic
     if not await ensure_user_registered(interaction):
         return
-    if not await check_commands_channel(interaction):
-        return
     await interaction.response.defer(ephemeral=True)
     await send_ghost_message(interaction, message, channel, media)
 
@@ -5106,8 +5025,6 @@ async def slash_ghost(interaction: discord.Interaction, message: str, channel: d
 @app_commands.describe(type="اختر النوع (اختياري - يترك فارغاً للاختيار التلقائي) / Choose type (optional - leave empty for auto)")
 async def slash_espresso(interaction: discord.Interaction, type: app_commands.Choice[str] = None):
     if not await ensure_user_registered(interaction):
-        return
-    if not await check_commands_channel(interaction):
         return
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
@@ -5131,12 +5048,29 @@ async def slash_espresso(interaction: discord.Interaction, type: app_commands.Ch
 async def slash_blz_transfer(interaction: discord.Interaction, target: discord.Member, amount: int, reason: str):
     if not await ensure_user_registered(interaction):
         return
-    if not await check_commands_channel(interaction):
-        return
     await interaction.response.defer(ephemeral=True)
     await transfer_coins(interaction, target, amount, reason)
 
-# ---- NEW Admin command for editing CP text (replaces multiple) ----
+# ---- RESTORE: /edit-info-ar and /edit-info-en (kept as original) ----
+@BOT.tree.command(name="edit-info-ar", description="تعديل النص العربي لقسم INFO للمستخدمين (Admin only) / Edit the Arabic user INFO text (Admin only)")
+@app_commands.default_permissions(administrator=True)
+async def edit_info_ar(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
+    current = await async_get_config_str('info_text_ar')
+    modal = SingleLangInfoModal('ar', current)
+    await interaction.response.send_modal(modal)
+
+@BOT.tree.command(name="edit-info-en", description="تعديل النص الإنجليزي لقسم INFO للمستخدمين (Admin only) / Edit the English user INFO text (Admin only)")
+@app_commands.default_permissions(administrator=True)
+async def edit_info_en(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
+    current = await async_get_config_str('info_text_en')
+    modal = SingleLangInfoModal('en', current)
+    await interaction.response.send_modal(modal)
+
+# ---- NEW Admin command for editing CP text (replaces /edit-info-cp-ar and /edit-info-cp-en) ----
 @BOT.tree.command(name="edit-cp-text", description="تحرير نص لوحة التحكم الرئيسية (Admin only) / Edit main Control Panel text (Admin only)")
 @app_commands.default_permissions(administrator=True)
 async def edit_cp_text(interaction: discord.Interaction):
