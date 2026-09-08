@@ -1,3 +1,10 @@
+# ==========================================
+# bot3.py – Final Fixed Version
+# All changes: interaction lifecycle standardised,
+# admin-wipe-user supports User ID, lucky-box-price added,
+# daily offer applied to actual purchase, modal labels fixed.
+# ==========================================
+
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
@@ -1606,11 +1613,12 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
 @BOT.tree.command(name="arrow", description="استخدم سهم الحظ على عضو آخر / Use a lucky arrow on another member")
 @app_commands.describe(target="العضو المستهدف / Target member")
 async def slash_arrow(interaction: discord.Interaction, target: discord.Member):
-    await interaction.response.defer(ephemeral=False)
+    # Always defer first after validation, then call shared logic
     if not await ensure_user_registered(interaction):
         return
     if not await check_commands_channel(interaction):
         return
+    await interaction.response.defer(ephemeral=False)
     await use_lucky_arrow(interaction, target)
 
 @BOT.command(name="arrow")
@@ -1786,11 +1794,12 @@ async def apply_time_freeze(interaction: discord.Interaction, target: discord.Me
 @BOT.tree.command(name="freeze", description="جمد عضو لمدة 15 دقيقة (يمنع كسب العملات) / Freeze a member for 15 minutes (prevents earning)")
 @app_commands.describe(target="العضو المستهدف / Target member")
 async def slash_freeze(interaction: discord.Interaction, target: discord.Member):
-    await interaction.response.defer(ephemeral=False)
+    # Validate first, defer, then call logic
     if not await ensure_user_registered(interaction):
         return
     if not await check_commands_channel(interaction):
         return
+    await interaction.response.defer(ephemeral=False)
     await apply_time_freeze(interaction, target)
 
 @BOT.command(name="freeze")
@@ -1861,13 +1870,13 @@ async def text_freeze(ctx, target: discord.Member):
 async def gift_shield(interaction: discord.Interaction, target: discord.Member, shield_type: str = "normal"):
     user = interaction.user
     if target.id == user.id:
-        await interaction.response.send_message("❌ لا يمكنك إهداء نفسك!\n❌ You cannot gift yourself!", ephemeral=True)
+        await interaction.followup.send("❌ لا يمكنك إهداء نفسك!\n❌ You cannot gift yourself!", ephemeral=True)
         return
     if not await ensure_user_registered(interaction):
         return
     econ_ban = await async_is_economy_banned(user.id)
     if econ_ban:
-        await interaction.response.send_message(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
+        await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
         return
     if shield_type == "advanced":
         col = "advanced_shield_count"
@@ -1879,10 +1888,10 @@ async def gift_shield(interaction: discord.Interaction, target: discord.Member, 
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow(f"SELECT {col} FROM users WHERE user_id = $1", user.id)
             if not row or row[col] <= 0:
-                await interaction.response.send_message(f"❌ ليس لديك {display} لإهدائها!\n❌ You don't have {display} to gift!", ephemeral=True)
+                await interaction.followup.send(f"❌ ليس لديك {display} لإهدائها!\n❌ You don't have {display} to gift!", ephemeral=True)
                 return
             if not await check_cooldown_db(conn, user.id, 'gift_shield', 600):
-                await interaction.response.send_message("⏳ انتظر 10 دقائق بين كل إهداء!\n⏳ Please wait 10 minutes between gifts!", ephemeral=True)
+                await interaction.followup.send("⏳ انتظر 10 دقائق بين كل إهداء!\n⏳ Please wait 10 minutes between gifts!", ephemeral=True)
                 return
             await conn.execute(f"UPDATE users SET {col} = {col} - 1 WHERE user_id = $1", user.id)
             await conn.execute("INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING", target.id)
@@ -1893,7 +1902,7 @@ async def gift_shield(interaction: discord.Interaction, target: discord.Member, 
         description=f"{user.mention} أهدى {display} إلى {target.mention}!\n{user.mention} gifted {display} to {target.mention}!",
         color=discord.Color.green()
     )
-    await interaction.response.send_message(embed=embed)
+    await interaction.followup.send(embed=embed)
 
 @BOT.tree.command(name="gift-shield", description="أهدي درعاً لعضو آخر / Gift a shield to another member")
 @app_commands.describe(target="العضو المستلم / Recipient", shield_type="نوع الدرع (normal/advanced) / Shield type")
@@ -1902,9 +1911,12 @@ async def gift_shield(interaction: discord.Interaction, target: discord.Member, 
     app_commands.Choice(name="Advanced Shield", value="advanced")
 ])
 async def slash_gift_shield(interaction: discord.Interaction, target: discord.Member, shield_type: app_commands.Choice[str] = None):
-    await interaction.response.defer(ephemeral=False)
+    # Validate, defer, then call logic
     if not await ensure_user_registered(interaction):
         return
+    if not await check_commands_channel(interaction):
+        return
+    await interaction.response.defer(ephemeral=False)
     shield_type_value = shield_type.value if shield_type else "normal"
     await gift_shield(interaction, target, shield_type_value)
 
@@ -2554,13 +2566,12 @@ async def send_ghost_message(interaction: discord.Interaction, message: str, cha
     if not await ensure_user_registered(interaction):
         return
     if not await check_cooldown(interaction.user.id, 'ghost_use', 5):
-        await interaction.response.send_message("⏳ انتظر 5 ثوانٍ بين كل استخدام!\n⏳ Please wait 5 seconds between uses!", ephemeral=True)
+        await interaction.followup.send("⏳ انتظر 5 ثوانٍ بين كل استخدام!\n⏳ Please wait 5 seconds between uses!", ephemeral=True)
         return
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
-        await interaction.response.send_message(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
+        await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True)
         return
-    await interaction.response.defer(ephemeral=True)
 
     async with db_lock:
         async with _db_pool.acquire() as conn:
@@ -2615,6 +2626,8 @@ class GhostModal(discord.ui.Modal):
         self.add_item(self.media_input)
 
     async def on_submit(self, interaction: discord.Interaction):
+        # Defer first, then call logic
+        await interaction.response.defer(ephemeral=True)
         if not await ensure_user_registered(interaction):
             return
         channel = None
@@ -3014,6 +3027,20 @@ async def generate_discount_cycle():
     return discounts
 
 async def get_discount_cycle():
+    # First check for a manually set daily offer (admin-set-daily-offer)
+    offer_item = await get_config_str('daily_offer_item')
+    offer_discount = await get_config_int('daily_offer_discount')
+    offer_expiry_str = await get_config_str('daily_offer_expiry')
+    now_utc = datetime.now(timezone.utc)
+    if offer_item and offer_discount > 0 and offer_expiry_str:
+        try:
+            expiry = datetime.fromisoformat(offer_expiry_str)
+            if now_utc < expiry:
+                return {offer_item: offer_discount}, expiry
+        except:
+            pass
+
+    # Otherwise generate random cycle
     async with db_lock:
         expiry_str = await get_config_str('discount_cycle_expiry')
         now_utc = datetime.now(timezone.utc)
@@ -4924,11 +4951,12 @@ async def troll_cmd(ctx, member: discord.Member, *, new_funny_name: str):
 
 @BOT.tree.command(name="troll", description="تغيير اسم عضو (حصري لرتبة Joker) / Change a member's nickname (Joker role required)")
 async def slash_troll_cmd(interaction: discord.Interaction, member: discord.Member, new_funny_name: str):
-    await interaction.response.defer(ephemeral=True)
+    # Validate, defer, then call logic
     if not await ensure_user_registered(interaction):
         return
     if not await check_commands_channel(interaction):
         return
+    await interaction.response.defer(ephemeral=True)
     await perform_joker_troll(interaction.user, member, new_funny_name.strip(), interaction.followup.send)
 
 @BOT.command(name="inventory")
@@ -5000,6 +5028,7 @@ async def slash_flash(interaction: discord.Interaction, target: discord.Member):
     media="رابط صورة أو فيديو (اختياري) / Image or video link (optional)"
 )
 async def slash_ghost(interaction: discord.Interaction, message: str, channel: discord.TextChannel = None, media: str = None):
+    # Defer first, then call logic
     if not await ensure_user_registered(interaction):
         return
     if not await check_commands_channel(interaction):
@@ -5820,23 +5849,19 @@ async def slash_cp_image_change(interaction: discord.Interaction, image_url: str
     await set_config_str('dashboard_embed_img', image_url)
     await interaction.response.send_message("✅ تم تحديث الصورة!\n✅ Image updated!", ephemeral=True)
 
-@BOT.tree.command(name="admin-wipe-user", description="مسح جميع بيانات عضو / Wipe user data (Admin only)")
+# ---- FIXED: admin-wipe-user using user_id int, supports left members ----
+@BOT.tree.command(name="admin-wipe-user", description="مسح جميع بيانات عضو (Admin only) / Wipe user data (Admin only)")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 @app_commands.describe(user_id="معرف المستخدم (رقمي) / User ID (numeric)")
-async def slash_wipe_user(interaction: discord.Interaction, user_id: str):
+async def slash_wipe_user(interaction: discord.Interaction, user_id: int):
     if not await is_admin_interaction(interaction):
-        return
-    try:
-        uid = int(user_id)
-    except ValueError:
-        await interaction.response.send_message("❌ يجب إدخال معرف رقمي صحيح.\n❌ Please enter a valid numeric ID.", ephemeral=True)
         return
     # التحقق من وجود المستخدم في قاعدة البيانات
     async with _db_pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT user_id FROM users WHERE user_id = $1", uid)
+        row = await conn.fetchrow("SELECT user_id FROM users WHERE user_id = $1", user_id)
         if not row:
-            await interaction.response.send_message(f"❌ المستخدم ذو المعرف `{uid}` غير موجود في قاعدة البيانات.\n❌ User with ID `{uid}` not found in database.", ephemeral=True)
+            await interaction.response.send_message(f"❌ المستخدم ذو المعرف `{user_id}` غير موجود في قاعدة البيانات.\n❌ User with ID `{user_id}` not found in database.", ephemeral=True)
             return
     # تنفيذ wipe
     async with _db_pool.acquire() as conn:
@@ -5844,9 +5869,9 @@ async def slash_wipe_user(interaction: discord.Interaction, user_id: str):
                           espresso_count = 0, ticket_count = 0, ghost_count = 0, kamikaze_uses = 0, 
                           joker_trolls = 0, lucky_arrow_count = 0, time_freeze_count = 0, 
                           advanced_shield_count = 0, espresso_pro_count = 0 
-                          WHERE user_id = $1""", uid)
-    await interaction.response.send_message(f"✅ تم مسح بيانات المستخدم ذو المعرف `{uid}`!\n✅ Wiped data for user ID `{uid}`!", ephemeral=True)
-    await async_log_action(interaction.user.id, "ADMIN_WIPE_USER", f"مسح بيانات المستخدم {uid}")
+                          WHERE user_id = $1""", user_id)
+    await interaction.response.send_message(f"✅ تم مسح بيانات المستخدم ذو المعرف `{user_id}`!\n✅ Wiped data for user ID `{user_id}`!", ephemeral=True)
+    await async_log_action(interaction.user.id, "ADMIN_WIPE_USER", f"مسح بيانات المستخدم {user_id}")
 
 @BOT.tree.command(name="admin-transfer-coins", description="تحويل عملات بين عضوين / Transfer coins between members (Admin only)")
 @app_commands.default_permissions(administrator=True)
