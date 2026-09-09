@@ -5089,9 +5089,19 @@ async def sync_commands(interaction: discord.Interaction):
         return
     await interaction.response.defer(ephemeral=True)
     try:
-        synced = await BOT.tree.sync()
-        await interaction.followup.send(f"✅ تمت المزامنة بنجاح! تم مزامنة {len(synced)} أمراً.\n✅ Sync successful! Synced {len(synced)} commands.", ephemeral=True)
-        await async_log_action(interaction.user.id, "SYNC_COMMANDS", f"Manually synced {len(synced)} commands")
+        # Sync globally
+        synced_global = await BOT.tree.sync()
+        guild_sync_results = []
+        for guild in BOT.guilds:
+            try:
+                guild_cmds = await BOT.tree.sync(guild=discord.Object(id=guild.id))
+                guild_sync_results.append(f"{guild.name} ({guild.id}): {len(guild_cmds)}")
+            except Exception as e:
+                guild_sync_results.append(f"{guild.name} ({guild.id}): FAILED - {e}")
+        msg = f"✅ تمت المزامنة بنجاح!\nالعالمي: {len(synced_global)} أمراً.\n"
+        msg += "السيرفرات:\n" + "\n".join(guild_sync_results)
+        await interaction.followup.send(msg, ephemeral=True)
+        await async_log_action(interaction.user.id, "SYNC_COMMANDS", f"Manually synced global {len(synced_global)} commands and guilds")
     except Exception as e:
         await interaction.followup.send(f"❌ فشلت المزامنة: {e}\n❌ Sync failed: {e}", ephemeral=True)
 
@@ -6023,21 +6033,28 @@ async def on_ready():
         except Exception as e:
             print(f"[Startup] Failed to init discount cycle: {e}")
     asyncio.create_task(init_daily_offer())
-    # ---- FIXED: Command sync with retry logic ----
+    # ---- FIXED: Command sync with retry logic AND guild sync ----
     max_retries = 5
     retry_delay = 5
     for attempt in range(1, max_retries + 1):
         try:
-            synced = await BOT.tree.sync()
-            print(f"📡 Successfully Synced {len(synced)} Slash Commands (attempt {attempt}).")
+            synced_global = await BOT.tree.sync()
+            print(f"📡 Successfully Synced {len(synced_global)} global Slash Commands (attempt {attempt}).")
+            # Also sync to each guild to remove stale guild commands
+            for guild in BOT.guilds:
+                try:
+                    guild_cmds = await BOT.tree.sync(guild=discord.Object(id=guild.id))
+                    print(f"  Synced {len(guild_cmds)} commands to guild {guild.name} ({guild.id})")
+                except Exception as e:
+                    print(f"  Failed to sync to guild {guild.id}: {e}")
             break
         except Exception as e:
             print(f"❌ Failed to sync commands (attempt {attempt}): {e}")
             if attempt < max_retries:
-                await asyncio.sleep(retry_delay * attempt)  # exponential backoff
+                await asyncio.sleep(retry_delay * attempt)
             else:
                 print("❌ Command sync failed after all retries.")
-    print("------ System Engines Active v9.2 (PostgreSQL, Async, Optimized, Bilingual UI, Persistent Hub, Discount Engine, Fixed Voice Tracking, Uncle Samson redesign, Sync retry) ------")
+    print("------ System Engines Active v9.2 (PostgreSQL, Async, Optimized, Bilingual UI, Persistent Hub, Discount Engine, Fixed Voice Tracking, Uncle Samson redesign, Sync retry & guild sync) ------")
 
 # ==========================================
 # END OF FILE
