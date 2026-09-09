@@ -165,21 +165,11 @@ async def init_db():
                 last_reward_timestamp DOUBLE PRECISION DEFAULT 0
             )
         """)
-        # FIX: Add voice_start_timestamp column if it doesn't exist (safer check)
+        # FIX: Add voice_start_timestamp column safely using IF NOT EXISTS
         try:
-            # Check if column exists using information_schema
-            row = await conn.fetchrow("""
-                SELECT 1 FROM information_schema.columns 
-                WHERE table_name='voice_tracking' AND column_name='voice_start_timestamp'
-            """)
-            if not row:
-                await conn.execute("ALTER TABLE voice_tracking ADD COLUMN voice_start_timestamp DOUBLE PRECISION DEFAULT 0")
-        except Exception:
-            # Fallback: try to add anyway (PostgreSQL 9.6+ supports IF NOT EXISTS)
-            try:
-                await conn.execute("ALTER TABLE voice_tracking ADD COLUMN IF NOT EXISTS voice_start_timestamp DOUBLE PRECISION DEFAULT 0")
-            except Exception:
-                pass
+            await conn.execute("ALTER TABLE voice_tracking ADD COLUMN IF NOT EXISTS voice_start_timestamp DOUBLE PRECISION DEFAULT 0")
+        except Exception as e:
+            print(f"[DB Migration] Failed to add voice_start_timestamp: {e}")
 
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS blacklisted_channels (
@@ -3911,24 +3901,22 @@ async def complete_daily_task(user_id):
     try:
         today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
         async with _db_pool.acquire() as conn:
-            result = await conn.execute(""" 
-                UPDATE daily_tasks
-                SET rewarded = TRUE
-                WHERE user_id = $1 AND assigned_date = $2 AND completed = TRUE AND rewarded = FALSE
-            """, user_id, today)
-            if result == "UPDATE 0":
-                return
-            row = await conn.fetchrow("SELECT task_id, reward_type, reward_value FROM daily_tasks WHERE user_id = $1 AND assigned_date = $2", user_id, today)
-            if not row:
-                return
-            task_id, reward_type, reward_value = row
+            # Use a transaction to ensure atomicity
+            async with conn.transaction():
+                result = await conn.execute(""" 
+                    UPDATE daily_tasks
+                    SET rewarded = TRUE
+                    WHERE user_id = $1 AND assigned_date = $2 AND completed = TRUE AND rewarded = FALSE
+                """, user_id, today)
+                if result == "UPDATE 0":
+                    return
+                row = await conn.fetchrow("SELECT task_id, reward_type, reward_value FROM daily_tasks WHERE user_id = $1 AND assigned_date = $2", user_id, today)
+                if not row:
+                    return
+                task_id, reward_type, reward_value = row
         if reward_type == "blz":
-            async with _db_pool.acquire() as conn:
-                await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", reward_value, user_id)
-                now_utc = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
-                await conn.execute("INSERT INTO user_balance_history (user_id, change_amount, reason, timestamp) VALUES ($1, $2, $3, $4)",
-                                   user_id, reward_value, "Daily Task Reward", now_utc)
-            await async_log_action(user_id, "DAILY_TASK_COMPLETE", f"Completed daily task {task_id} for {reward_value} BLZ")
+            async with db_lock:
+                await async_update_balance(user_id, reward_value, "Daily Task Reward")
         else:
             item_map = {
                 "ticket": "ticket_count",
@@ -3937,8 +3925,9 @@ async def complete_daily_task(user_id):
             }
             col = item_map.get(reward_type, "ticket_count")
             qty = 1 if reward_type == "ticket" else (2 if reward_type == "ticket_x2" else 3)
-            async with _db_pool.acquire() as conn:
-                await conn.execute(f"UPDATE users SET {col} = {col} + $1 WHERE user_id = $2", qty, user_id)
+            async with db_lock:
+                async with _db_pool.acquire() as conn:
+                    await conn.execute(f"UPDATE users SET {col} = {col} + $1 WHERE user_id = $2", qty, user_id)
             await async_log_action(user_id, "DAILY_TASK_COMPLETE", f"Completed daily task {task_id} for {qty}x {reward_type}")
         try:
             user = await BOT.fetch_user(user_id)
@@ -6034,27 +6023,36 @@ async def on_ready():
             print(f"[Startup] Failed to init discount cycle: {e}")
     asyncio.create_task(init_daily_offer())
     # ---- FIXED: Command sync with retry logic AND guild sync ----
-    max_retries = 5
+    max_retries = 7  # Increased for reliability
     retry_delay = 5
+    # Global sync
+    global_synced = False
     for attempt in range(1, max_retries + 1):
         try:
             synced_global = await BOT.tree.sync()
             print(f"📡 Successfully Synced {len(synced_global)} global Slash Commands (attempt {attempt}).")
-            # Also sync to each guild to remove stale guild commands
-            for guild in BOT.guilds:
-                try:
-                    guild_cmds = await BOT.tree.sync(guild=discord.Object(id=guild.id))
-                    print(f"  Synced {len(guild_cmds)} commands to guild {guild.name} ({guild.id})")
-                except Exception as e:
-                    print(f"  Failed to sync to guild {guild.id}: {e}")
+            global_synced = True
             break
         except Exception as e:
-            print(f"❌ Failed to sync commands (attempt {attempt}): {e}")
+            print(f"❌ Failed to sync global commands (attempt {attempt}): {e}")
             if attempt < max_retries:
                 await asyncio.sleep(retry_delay * attempt)
             else:
-                print("❌ Command sync failed after all retries.")
-    print("------ System Engines Active v9.2 (PostgreSQL, Async, Optimized, Bilingual UI, Persistent Hub, Discount Engine, Fixed Voice Tracking, Uncle Samson redesign, Sync retry & guild sync) ------")
+                print("❌ Global command sync failed after all retries.")
+    # Guild sync (even if global sync failed, try to sync per guild)
+    for guild in BOT.guilds:
+        for attempt in range(1, max_retries + 1):
+            try:
+                guild_cmds = await BOT.tree.sync(guild=discord.Object(id=guild.id))
+                print(f"  Synced {len(guild_cmds)} commands to guild {guild.name} ({guild.id}) (attempt {attempt}).")
+                break
+            except Exception as e:
+                print(f"  Failed to sync to guild {guild.id} (attempt {attempt}): {e}")
+                if attempt < max_retries:
+                    await asyncio.sleep(retry_delay * attempt)
+                else:
+                    print(f"  Failed to sync to guild {guild.id} after all retries.")
+    print("------ System Engines Active v9.3 (PostgreSQL, Async, Optimized, Bilingual UI, Persistent Hub, Discount Engine, Fixed Voice Tracking, Uncle Samson redesign, Enhanced Sync retry & guild sync) ------")
 
 # ==========================================
 # END OF FILE
