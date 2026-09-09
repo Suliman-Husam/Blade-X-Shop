@@ -3418,7 +3418,7 @@ class SingleLangInfoModal(discord.ui.Modal):
             await async_set_config_str('info_text_en', self.input.value)
         await interaction.response.send_message("✅ تم حفظ التعديل!\n✅ Edit saved!", ephemeral=True)
 
-# ---- NEW: Single modal for Control Panel INFO ----
+# ---- NEW: Single modal for Control Panel INFO (now used by /edit-panel-text) ----
 class ControlPanelInfoModal(discord.ui.Modal):
     def __init__(self, initial_ar, initial_en):
         super().__init__(title="تحرير نص لوحة التحكم / Edit Control Panel Text")
@@ -5060,9 +5060,10 @@ async def edit_info_en(interaction: discord.Interaction):
     await interaction.response.send_modal(modal)
 
 # ---- NEW Admin command for editing CP text (replaces /edit-info-cp-ar and /edit-info-cp-en) ----
-@BOT.tree.command(name="edit-cp-text", description="تحرير نص لوحة التحكم الرئيسية (Admin only) / Edit main Control Panel text (Admin only)")
+# CORRECTED: Command name is now /edit-panel-text
+@BOT.tree.command(name="edit-panel-text", description="تحرير نص لوحة التحكم الرئيسية (Admin only) / Edit main Control Panel text (Admin only)")
 @app_commands.default_permissions(administrator=True)
-async def edit_cp_text(interaction: discord.Interaction):
+async def edit_panel_text(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
     current_ar = await async_get_config_str('cp_info_text_ar')
@@ -5824,6 +5825,7 @@ async def slash_cp_image_change(interaction: discord.Interaction, image_url: str
     await interaction.response.send_message("✅ تم تحديث الصورة!\n✅ Image updated!", ephemeral=True)
 
 # ---- FIXED: admin-wipe-user using user_id int, supports left members ----
+# Also made atomic with transaction and db_lock
 @BOT.tree.command(name="admin-wipe-user", description="مسح جميع بيانات عضو (Admin only) / Wipe user data (Admin only)")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
@@ -5837,13 +5839,15 @@ async def slash_wipe_user(interaction: discord.Interaction, user_id: int):
         if not row:
             await interaction.response.send_message(f"❌ المستخدم ذو المعرف `{user_id}` غير موجود في قاعدة البيانات.\n❌ User with ID `{user_id}` not found in database.", ephemeral=True)
             return
-    # تنفيذ wipe
-    async with _db_pool.acquire() as conn:
-        await conn.execute("""UPDATE users SET balance = 0, flashbang_count = 0, shield_count = 0, 
-                          espresso_count = 0, ticket_count = 0, ghost_count = 0, kamikaze_uses = 0, 
-                          joker_trolls = 0, lucky_arrow_count = 0, time_freeze_count = 0, 
-                          advanced_shield_count = 0, espresso_pro_count = 0 
-                          WHERE user_id = $1""", user_id)
+    # تنفيذ wipe باستخدام معاملة وقفل
+    async with db_lock:
+        async with _db_pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("""UPDATE users SET balance = 0, flashbang_count = 0, shield_count = 0, 
+                                  espresso_count = 0, ticket_count = 0, ghost_count = 0, kamikaze_uses = 0, 
+                                  joker_trolls = 0, lucky_arrow_count = 0, time_freeze_count = 0, 
+                                  advanced_shield_count = 0, espresso_pro_count = 0 
+                                  WHERE user_id = $1""", user_id)
     # Try to send a DM to the user if they are in the guild
     try:
         user = await BOT.fetch_user(user_id)
