@@ -3315,9 +3315,17 @@ async def process_shop_purchase_execute(interaction, item, quantity, total_price
                 return
             await conn.execute("UPDATE users SET balance = balance - $1 WHERE user_id = $2", total_price, interaction.user.id)
             await conn.execute("UPDATE users SET total_spent = total_spent + $1 WHERE user_id = $2", total_price, interaction.user.id)
-            # Record daily purchase if limit is set
+            # Record daily purchase using the same connection because the limit row may be locked above.
             if limit is not None and limit > 0:
-                await record_daily_purchase(interaction.user.id, item, quantity)
+                today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+                await conn.execute(
+                    'INSERT INTO user_daily_limits (user_id, item_type, purchased_today, last_purchase_date) '
+                    'VALUES ($1, $2, $3, $4) '
+                    'ON CONFLICT (user_id, item_type) DO UPDATE SET '
+                    'purchased_today = user_daily_limits.purchased_today + EXCLUDED.purchased_today, '
+                    'last_purchase_date = EXCLUDED.last_purchase_date',
+                    interaction.user.id, item, quantity, today
+                )
             msg = None
             if item == "smuggle_role":
                 expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=45)
@@ -3899,8 +3907,12 @@ async def update_daily_task_progress(user_id, task_type, increment=1):
                 )
                 if row2 and row2['progress'] >= row2['required']:
                     await conn.execute("UPDATE daily_tasks SET completed = TRUE WHERE user_id = $1 AND assigned_date = $2", user_id, today)
-                    await complete_daily_task(user_id)
-                    return True
+                    task_completed = True
+                else:
+                    task_completed = False
+        if task_completed:
+            await complete_daily_task(user_id)
+            return True
         return False
     except Exception as e:
         print(f"[Daily Tasks] Update error: {e}")
@@ -3926,6 +3938,7 @@ async def complete_daily_task(user_id):
         if reward_type == "blz":
             async with db_lock:
                 await async_update_balance(user_id, reward_value, "Daily Task Reward")
+            await async_log_action(user_id, "DAILY_TASK_COMPLETE", f"Completed daily task {task_id} for {reward_value} BLZ")
         else:
             item_map = {
                 "ticket": "ticket_count",
@@ -6009,8 +6022,12 @@ async def on_ready():
                     print(f"[Security] Removed move/disconnect from Kamikaze role in {guild.name}")
                 except Exception as e:
                     print(f"[Security] Failed to edit Kamikaze role permissions: {e}")
-        # Initialize invite cache for each guild
-        await update_invite_cache(guild)
+        # Initialize invite cache for each guild without allowing a cache failure
+        # to abort the rest of on_ready() and block command synchronization.
+        try:
+            await update_invite_cache(guild)
+        except Exception as e:
+            print(f"[Startup] Invite cache update failed for guild {guild.id}: {e}")
         # Ensure the hub message exists or recreate it
         channel_id = await get_hub_channel_id()
         message_id = await get_hub_message_id()
@@ -6024,9 +6041,14 @@ async def on_ready():
                 except discord.NotFound:
                     print(f"[Hub Recovery] Hub message missing in guild {guild.id}, recreating...")
                     await recreate_hub(channel)
-    voice_rewards_engine.start()
-    check_expired_effects.start()
-    check_hub_recovery.start()
+                except Exception as e:
+                    print(f"[Hub Recovery] Startup hub check failed for guild {guild.id}: {e}")
+    if not voice_rewards_engine.is_running():
+        voice_rewards_engine.start()
+    if not check_expired_effects.is_running():
+        check_expired_effects.start()
+    if not check_hub_recovery.is_running():
+        check_hub_recovery.start()
     async def init_daily_offer():
         try:
             # Ensure discount cycle is generated
@@ -6052,7 +6074,20 @@ async def on_ready():
                 await asyncio.sleep(retry_delay * attempt)
             else:
                 print("❌ Global command sync failed after all retries.")
-    # Guild sync (even if global sync failed, try to sync per guild)
+
+    # This bot defines its application commands globally. Clear only stale
+    # guild-scoped registrations left by older versions; do not copy globals
+    # into guild scope, which would create duplicate commands.
+    if global_synced:
+        for guild in BOT.guilds:
+            try:
+                BOT.tree.clear_commands(guild=guild)
+                await BOT.tree.sync(guild=guild)
+                print(f"  Cleared stale guild command registrations for {guild.name} ({guild.id}).")
+            except Exception as e:
+                print(f"  Failed to clear stale guild commands for {guild.id}: {e}")
+
+    # Guild sync (kept only as cleanup of legacy guild-scoped registrations)
     for guild in BOT.guilds:
         for attempt in range(1, max_retries + 1):
             try:
