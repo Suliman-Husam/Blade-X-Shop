@@ -2986,10 +2986,8 @@ async def generate_discount_cycle():
         num_items = 1
     else:
         num_items = 2
-    # Select random items without duplicates
+    # Select random items without duplicates from all items
     available = SHOP_ITEMS_LIST.copy()
-    # Remove role items from discount (roles are not usually discounted)
-    available = [item for item in available if item not in ['smuggle_role', 'kamikaze_role', 'joker_role']]
     selected = random.sample(available, min(num_items, len(available)))
     discounts = {}
     for item in selected:
@@ -3133,12 +3131,11 @@ class ShopDropdown(discord.ui.Select):
             }.get(item_key, item_key)
             base_price = self.price_cache.get(item_key, 1000)
             discounted, discount_percent = self.discounted_prices.get(item_key, (base_price, 0))
-            # Build label with clean formatting
+            # Build label without emoji markup, use emoji parameter
             if discount_percent > 0:
-                discounted_str = f"{discounted} {COIN_EMOJI}"
-                label = f"{DISCOUNT_EMOJI} {display_name} — {discounted_str} ({discount_percent}% OFF) {COIN_EMOJI}"
+                label = f"{display_name} — {discounted} ({discount_percent}% OFF)"
             else:
-                label = f"{display_name} — {base_price} {COIN_EMOJI}"
+                label = f"{display_name} — {base_price}"
             # Truncate if too long (max 100 chars for label)
             if len(label) > 100:
                 label = label[:97] + "..."
@@ -3146,6 +3143,7 @@ class ShopDropdown(discord.ui.Select):
                 discord.SelectOption(
                     label=label,
                     value=item_key,
+                    emoji=COIN_EMOJI  # custom emoji as option emoji
                 )
             )
         super().__init__(placeholder="اختر أيتم أو رتبة للشراء... / Select an item or role to buy...", options=options[:25])
@@ -3291,33 +3289,35 @@ async def record_daily_purchase(user_id, item_type, quantity):
 # ---- PROCESS SHOP PURCHASE (Fixed for Joker & Kamikaze permanent) ----
 async def process_shop_purchase_execute(interaction, item, quantity, total_price):
     # total_price already includes discount
-    can_purchase, purchased = await async_check_daily_purchase_limit(interaction.user.id, item, quantity)
-    if not can_purchase:
-        await interaction.followup.send(f"❌ لقد تجاوزت الحد اليومي لـ {item}! (الحد: {await async_get_daily_limit(item)})\n❌ You exceeded daily limit for {item}! (limit: {await async_get_daily_limit(item)})", ephemeral=True)
-        async def delete_result():
-            await asyncio.sleep(5)
-            try:
-                await safe_delete_message(await interaction.original_response())
-            except:
-                pass
-        asyncio.create_task(delete_result())
-        return
+    # Check daily limit inside transaction for atomicity
+    limit = await get_daily_limit(item)
     async with db_lock:
         async with _db_pool.acquire() as conn:
+            # Lock the daily limit row
+            if limit is not None and limit > 0:
+                today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+                row = await conn.fetchrow(
+                    "SELECT purchased_today, last_purchase_date FROM user_daily_limits WHERE user_id = $1 AND item_type = $2 FOR UPDATE",
+                    interaction.user.id, item
+                )
+                if row and row['last_purchase_date'] == today:
+                    purchased = row['purchased_today']
+                else:
+                    purchased = 0
+                if purchased + quantity > limit:
+                    await interaction.followup.send(f"❌ لقد تجاوزت الحد اليومي لـ {item}! (الحد: {limit})\n❌ You exceeded daily limit for {item}! (limit: {limit})", ephemeral=True)
+                    return
+            # Check balance and purchase
             row = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", interaction.user.id)
             bal = row['balance'] if row else 1000
             if bal < total_price:
                 await interaction.followup.send(f"❌ رصيدك غير كافٍ! تحتاج {total_price} {COIN_EMOJI}.\n❌ Insufficient balance! Need {total_price} {COIN_EMOJI}.", ephemeral=True)
-                async def delete_result():
-                    await asyncio.sleep(5)
-                    try:
-                        await safe_delete_message(await interaction.original_response())
-                    except:
-                        pass
-                asyncio.create_task(delete_result())
                 return
             await conn.execute("UPDATE users SET balance = balance - $1 WHERE user_id = $2", total_price, interaction.user.id)
             await conn.execute("UPDATE users SET total_spent = total_spent + $1 WHERE user_id = $2", total_price, interaction.user.id)
+            # Record daily purchase if limit is set
+            if limit is not None and limit > 0:
+                await record_daily_purchase(interaction.user.id, item, quantity)
             msg = None
             if item == "smuggle_role":
                 expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=45)
@@ -3371,7 +3371,6 @@ async def process_shop_purchase_execute(interaction, item, quantity, total_price
                 col_name = f"{item}_count"
                 await conn.execute(f"UPDATE users SET {col_name} = {col_name} + $1 WHERE user_id = $2", quantity, interaction.user.id)
                 msg = f"✅ تم شراء {quantity}x {item} بنجاح! تم خصم {total_price} {COIN_EMOJI}.\n✅ Successfully bought {quantity}x {item}! Deducted {total_price} {COIN_EMOJI}."
-            await record_daily_purchase(interaction.user.id, item, quantity)
     await async_log_action(interaction.user.id, "BUY_SHOP", f"اشترى {quantity}x {item} بمبلغ {total_price}")
     await check_and_update_buyer_role(interaction.user)
     await update_daily_task_progress(interaction.user.id, "shop", 1)
@@ -3861,37 +3860,47 @@ def generate_task_requirements(task_id):
     required = required_map.get(task_id, 10)
     return required, reward_type, reward_value
 
+# ---- FIXED: Atomic daily task progress update ----
 async def update_daily_task_progress(user_id, task_type, increment=1):
     try:
         today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
         async with _db_pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT task_id, progress, required, completed, rewarded FROM daily_tasks WHERE user_id = $1 AND assigned_date = $2", user_id, today)
-            if not row or row['completed'] or row['rewarded']:
-                return False
-            task_id = row['task_id']
-            task_type_map = {
-                "message": [1,2,3,4,5],
-                "media": [6,7,8],
-                "video": [9,10],
-                "reaction": [11,12,13],
-                "voice": [14,15,16],
-                "item": [17],
-                "shop": [18],
-                "trade": [19],
-                "luckybox": [20]
-            }
-            if task_id not in task_type_map.get(task_type, []):
-                return False
-            await conn.execute(""" 
-                UPDATE daily_tasks
-                SET progress = LEAST(progress + $1, required)
-                WHERE user_id = $2 AND assigned_date = $3 AND completed = FALSE AND rewarded = FALSE
-            """, increment, user_id, today)
-            row2 = await conn.fetchrow("SELECT progress, required FROM daily_tasks WHERE user_id = $1 AND assigned_date = $2 AND completed = FALSE AND rewarded = FALSE", user_id, today)
-            if row2 and row2['progress'] >= row2['required']:
-                await conn.execute("UPDATE daily_tasks SET completed = TRUE WHERE user_id = $1 AND assigned_date = $2", user_id, today)
-                await complete_daily_task(user_id)
-                return True
+            async with conn.transaction():
+                # Lock the row for update
+                row = await conn.fetchrow(
+                    "SELECT task_id, progress, required, completed, rewarded FROM daily_tasks WHERE user_id = $1 AND assigned_date = $2 FOR UPDATE",
+                    user_id, today
+                )
+                if not row or row['completed'] or row['rewarded']:
+                    return False
+                task_id = row['task_id']
+                task_type_map = {
+                    "message": [1,2,3,4,5],
+                    "media": [6,7,8],
+                    "video": [9,10],
+                    "reaction": [11,12,13],
+                    "voice": [14,15,16],
+                    "item": [17],
+                    "shop": [18],
+                    "trade": [19],
+                    "luckybox": [20]
+                }
+                if task_id not in task_type_map.get(task_type, []):
+                    return False
+                # Atomic update with condition to avoid overshoot
+                await conn.execute(
+                    "UPDATE daily_tasks SET progress = LEAST(progress + $1, required) WHERE user_id = $2 AND assigned_date = $3 AND completed = FALSE AND rewarded = FALSE",
+                    increment, user_id, today
+                )
+                # Check if task is now completed
+                row2 = await conn.fetchrow(
+                    "SELECT progress, required FROM daily_tasks WHERE user_id = $1 AND assigned_date = $2 AND completed = FALSE AND rewarded = FALSE",
+                    user_id, today
+                )
+                if row2 and row2['progress'] >= row2['required']:
+                    await conn.execute("UPDATE daily_tasks SET completed = TRUE WHERE user_id = $1 AND assigned_date = $2", user_id, today)
+                    await complete_daily_task(user_id)
+                    return True
         return False
     except Exception as e:
         print(f"[Daily Tasks] Update error: {e}")
