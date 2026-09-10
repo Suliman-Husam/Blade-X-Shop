@@ -3119,45 +3119,66 @@ class ShopQuantityModal(discord.ui.Modal):
         view = ConfirmPurchaseView(interaction.user.id, self.item_key, quantity, total_price)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
-# ---- Shop Dropdown with clean price display ----
+# ---- Shop Dropdown with clean price display (FIXED: emoji rendering) ----
 class ShopDropdown(discord.ui.Select):
+    # Unicode emoji per item — used as SelectOption.emoji (Discord does not render
+    # custom emoji markup inside label as emoji, so we use unicode here and show
+    # the coin custom emoji in the surrounding message instead).
+    ITEM_EMOJIS = {
+        "flashbang": "💥",
+        "shield": "🛡️",
+        "espresso_basic": "☕",
+        "espresso_pro": "☕",
+        "ticket": "🎰",
+        "ghost": "👻",
+        "lucky_arrow": "🎯",
+        "time_freeze": "⏳",
+        "advanced_shield": "🛡️",
+        "smuggle_role": "🕵️",
+        "kamikaze_role": "💣",
+        "joker_role": "🦹",
+    }
+    # Clean item names (no emoji markup in labels)
+    ITEM_NAMES = {
+        "flashbang": "Flashbang",
+        "shield": "Shield",
+        "espresso_basic": "Espresso Basic",
+        "espresso_pro": "Espresso Pro",
+        "ticket": "Lucky Ticket",
+        "ghost": "Ghost",
+        "lucky_arrow": "Lucky Arrow",
+        "time_freeze": "Time Freeze",
+        "advanced_shield": "Advanced Shield",
+        "smuggle_role": "Smuggler Role [45m]",
+        "kamikaze_role": "Kamikaze Role (Permanent)",
+        "joker_role": "Joker Role (Permanent)",
+    }
+
     def __init__(self, price_cache, discounted_prices):
         self.price_cache = price_cache or {}
         self.discounted_prices = discounted_prices or {}
         options = []
         for item_key in SHOP_ITEMS_LIST:
-            display_name = {
-                "flashbang": "💥 Flashbang",
-                "shield": "🛡️ Shield",
-                "espresso_basic": "☕ Espresso Basic",
-                "espresso_pro": "☕ Espresso Pro",
-                "ticket": "🎰 Lucky Ticket",
-                "ghost": "👻 Ghost",
-                "lucky_arrow": f"{EMOJI_TARGET} Lucky Arrow",
-                "time_freeze": f"{EMOJI_CLOCK} Time Freeze",
-                "advanced_shield": "🛡️ Advanced Shield",
-                "smuggle_role": "🕵️ Smuggler Role [45m]",
-                "kamikaze_role": "💣 Kamikaze Role (Permanent)",
-                "joker_role": "🦹 Joker Role (Permanent)",
-            }.get(item_key, item_key)
+            item_name = self.ITEM_NAMES.get(item_key, item_key)
             base_price = self.price_cache.get(item_key, 1000)
             discounted, discount_percent = self.discounted_prices.get(item_key, (base_price, 0))
-            # Build label without emoji markup, use emoji parameter
             if discount_percent > 0:
-                label = f"{display_name} — {discounted} ({discount_percent}% OFF)"
+                label = f"{item_name} - {discounted} ({discount_percent}% OFF)"
             else:
-                label = f"{display_name} — {base_price}"
-            # Truncate if too long (max 100 chars for label)
+                label = f"{item_name} - {base_price}"
             if len(label) > 100:
                 label = label[:97] + "..."
             options.append(
                 discord.SelectOption(
                     label=label,
                     value=item_key,
-                    emoji=COIN_EMOJI  # custom emoji as option emoji
+                    emoji=self.ITEM_EMOJIS.get(item_key, "🪙")
                 )
             )
-        super().__init__(placeholder="اختر أيتم أو رتبة للشراء... / Select an item or role to buy...", options=options[:25])
+        super().__init__(
+            placeholder="اختر أيتم أو رتبة للشراء... / Select an item or role to buy...",
+            options=options[:25]
+        )
 
     async def callback(self, interaction: discord.Interaction):
         if not await ensure_user_registered(interaction):
@@ -3436,7 +3457,7 @@ class SingleLangInfoModal(discord.ui.Modal):
             await async_set_config_str('info_text_en', self.input.value)
         await interaction.response.send_message("✅ تم حفظ التعديل!\n✅ Edit saved!", ephemeral=True)
 
-# ---- NEW: Single modal for Control Panel INFO (now used by /edit-panel-text) ----
+# ---- Modal for Control Panel INFO (used by /edit-info-cp-ar) ----
 class ControlPanelInfoModal(discord.ui.Modal):
     def __init__(self, initial_ar, initial_en):
         super().__init__(title="تحرير نص لوحة التحكم / Edit Control Panel Text")
@@ -3546,8 +3567,12 @@ class ControlPanelView(discord.ui.View):
             price_cache[item] = await async_get_price(item)
             discounted, percent = await get_discounted_price(item)
             discounted_prices[item] = (discounted, percent)
-        # Updated text: only "🛒 **المتجر / Shop**"
-        msg = await interaction.followup.send("🛒 **المتجر / Shop**", ephemeral=True)
+        # Show the coin emoji in the message text (custom emoji markup in SelectOption
+        # labels is not rendered as emoji by Discord; only SelectOption.emoji is rendered).
+        msg = await interaction.followup.send(
+            f"🛒 **المتجر / Shop** {COIN_EMOJI} — الأسعار معروضة داخل القائمة / Prices shown in the dropdown",
+            ephemeral=True
+        )
         dropdown = ShopDropdown(price_cache, discounted_prices)
         view = discord.ui.View()
         view.add_item(dropdown)
@@ -3932,6 +3957,9 @@ async def update_daily_task_progress(user_id, task_type, increment=1):
 async def complete_daily_task(user_id):
     try:
         today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+        task_id = None
+        reward_type = None
+        reward_value = None
         async with _db_pool.acquire() as conn:
             # Use a transaction to ensure atomicity
             async with conn.transaction():
@@ -3962,26 +3990,41 @@ async def complete_daily_task(user_id):
                 async with _db_pool.acquire() as conn:
                     await conn.execute(f"UPDATE users SET {col} = {col} + $1 WHERE user_id = $2", qty, user_id)
             await async_log_action(user_id, "DAILY_TASK_COMPLETE", f"Completed daily task {task_id} for {qty}x {reward_type}")
+        # DM delivery — reward has already been granted and logged above; DM failure
+        # must NOT roll back the reward, but MUST be surfaced clearly in logs.
         try:
             user = await BOT.fetch_user(user_id)
-            if user:
-                task_name = get_task_name(task_id)
-                if reward_type == "blz":
-                    reward_display = f"{reward_value} {COIN_EMOJI}"
-                else:
-                    qty = 1 if reward_type == "ticket" else (2 if reward_type == "ticket_x2" else 3)
-                    reward_display = f"{qty}x {reward_type}"
-                embed = discord.Embed(
-                    title="🎉 **أكملت مهمتك اليومية!** / **Daily Task Completed!**",
-                    description=(
-                        f"🎉 **أكملت مهمتك اليومية!**\n\nالمهمة: {task_name}\nالمكافأة: {reward_display}\n\n"
-                        f"🎉 **Daily Task Completed!**\n\nTask: {task_name}\nReward: {reward_display}"
-                    ),
-                    color=discord.Color.green()
-                )
-                await user.send(embed=embed)
+        except discord.NotFound:
+            print(f"[Daily Tasks] DM skipped: user {user_id} not found.")
+            user = None
+        except discord.HTTPException as e:
+            print(f"[Daily Tasks] fetch_user failed for {user_id}: {e}")
+            user = None
+        if user is None:
+            return
+        task_name = get_task_name(task_id)
+        if reward_type == "blz":
+            reward_display = f"{reward_value} {COIN_EMOJI}"
+        else:
+            qty = 1 if reward_type == "ticket" else (2 if reward_type == "ticket_x2" else 3)
+            reward_display = f"{qty}x {reward_type}"
+        embed = discord.Embed(
+            title="🎉 **أكملت مهمتك اليومية!** / **Daily Task Completed!**",
+            description=(
+                f"🎉 **أكملت مهمتك اليومية!**\n\nالمهمة: {task_name}\nالمكافأة: {reward_display}\n\n"
+                f"🎉 **Daily Task Completed!**\n\nTask: {task_name}\nReward: {reward_display}"
+            ),
+            color=discord.Color.green()
+        )
+        try:
+            await user.send(embed=embed)
+            print(f"[Daily Tasks] Completion DM sent to {user_id} (task {task_id}).")
+        except discord.Forbidden:
+            print(f"[Daily Tasks] DM blocked by user {user_id} (DMs disabled).")
+        except discord.HTTPException as e:
+            print(f"[Daily Tasks] DM send HTTPException for {user_id}: {e}")
         except Exception as e:
-            print(f"[Daily Tasks] DM error: {e}")
+            print(f"[Daily Tasks] Unexpected DM error for {user_id}: {e}")
     except Exception as e:
         print(f"[Daily Tasks] Completion error: {e}")
 
@@ -5092,11 +5135,12 @@ async def edit_info_en(interaction: discord.Interaction):
     modal = SingleLangInfoModal('en', current)
     await interaction.response.send_modal(modal)
 
-# ---- NEW Admin command for editing CP text (replaces /edit-info-cp-ar and /edit-info-cp-en) ----
-# CORRECTED: Command name is now /edit-panel-text
-@BOT.tree.command(name="edit-panel-text", description="تحرير نص لوحة التحكم الرئيسية (Admin only) / Edit main Control Panel text (Admin only)")
+# ---- Admin command for editing main Control Panel (Hub) text ----
+# Edits cp_info_text_ar / cp_info_text_en consumed by !setup-hub and recreate_hub().
+# No changes to buttons, views, or callbacks of the Hub.
+@BOT.tree.command(name="edit-info-cp-ar", description="تحرير نص لوحة التحكم الرئيسية (Admin only) / Edit main Control Panel text (Admin only)")
 @app_commands.default_permissions(administrator=True)
-async def edit_panel_text(interaction: discord.Interaction):
+async def edit_info_cp_ar(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
     current_ar = await async_get_config_str('cp_info_text_ar')
@@ -5104,7 +5148,7 @@ async def edit_panel_text(interaction: discord.Interaction):
     modal = ControlPanelInfoModal(current_ar, current_en)
     await interaction.response.send_modal(modal)
 
-# ---- NEW: Admin command to force sync slash commands ----
+# ---- Admin command to force sync slash commands ----
 @BOT.tree.command(name="sync-commands", description="إعادة مزامنة الأوامر السلاكش يدوياً (Admin only) / Manually sync slash commands (Admin only)")
 @app_commands.default_permissions(administrator=True)
 async def sync_commands(interaction: discord.Interaction):
@@ -5112,23 +5156,28 @@ async def sync_commands(interaction: discord.Interaction):
         return
     await interaction.response.defer(ephemeral=True)
     try:
-        # Sync globally
+        # Sync global commands only.
+        # IMPORTANT: never call tree.sync(guild=...) with global commands present,
+        # because that mirrors them into guild scope and produces
+        # CommandSignatureMismatch when the global signature later changes.
         synced_global = await BOT.tree.sync()
+        # Clear stale guild-scoped registrations (from previous bot versions).
         guild_sync_results = []
         for guild in BOT.guilds:
             try:
-                guild_cmds = await BOT.tree.sync(guild=discord.Object(id=guild.id))
-                guild_sync_results.append(f"{guild.name} ({guild.id}): {len(guild_cmds)}")
+                BOT.tree.clear_commands(guild=guild)
+                cleared = await BOT.tree.sync(guild=discord.Object(id=guild.id))
+                guild_sync_results.append(f"{guild.name} ({guild.id}): cleared ({len(cleared)} guild cmds)")
             except Exception as e:
                 guild_sync_results.append(f"{guild.name} ({guild.id}): FAILED - {e}")
         msg = f"✅ تمت المزامنة بنجاح!\nالعالمي: {len(synced_global)} أمراً.\n"
-        msg += "السيرفرات:\n" + "\n".join(guild_sync_results)
+        msg += "تنظيف الأوامر القديمة في السيرفرات:\n" + "\n".join(guild_sync_results)
         await interaction.followup.send(msg, ephemeral=True)
-        await async_log_action(interaction.user.id, "SYNC_COMMANDS", f"Manually synced global {len(synced_global)} commands and guilds")
+        await async_log_action(interaction.user.id, "SYNC_COMMANDS", f"Synced global {len(synced_global)} commands; cleared stale guild commands")
     except Exception as e:
         await interaction.followup.send(f"❌ فشلت المزامنة: {e}\n❌ Sync failed: {e}", ephemeral=True)
 
-# ---- NEW: Lucky Box price command ----
+# ---- Lucky Box price command ----
 @BOT.tree.command(name="lucky-box-price", description="تعديل سعر صندوق الحظ (Admin only) / Set Lucky Box price (Admin only)")
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(price="السعر الجديد بالعملات / New price in coins")
@@ -5142,7 +5191,7 @@ async def lucky_box_price(interaction: discord.Interaction, price: int):
     await interaction.response.send_message(f"✅ تم تعيين سعر صندوق الحظ إلى {price} {COIN_EMOJI}!\n✅ Lucky Box price set to {price} {COIN_EMOJI}!", ephemeral=True)
     await async_log_action(interaction.user.id, "LUCKY_BOX_PRICE", f"Set price to {price}")
 
-# ---- NEW: Uncle Samson settings command ----
+# ---- Uncle Samson settings command ----
 @BOT.tree.command(name="uncle-samson", description="إدارة إعدادات العم شمشون (Admin only) / Manage Uncle Samson settings (Admin only)")
 @app_commands.default_permissions(administrator=True)
 async def uncle_samson(interaction: discord.Interaction):
