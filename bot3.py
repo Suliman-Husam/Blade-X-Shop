@@ -509,6 +509,17 @@ class CustomBot(commands.Bot):
         await init_db_pool()
         await init_db()
         print("[Database] PostgreSQL pool initialized and tables created.")
+        max_retries = 7
+        retry_delay = 5
+        for attempt in range(1, max_retries + 1):
+            try:
+                synced_global = await self.tree.sync()
+                print(f"📡 Successfully Synced {len(synced_global)} global Slash Commands (setup_hook attempt {attempt}).")
+                break
+            except Exception as e:
+                print(f"❌ Failed to sync global commands in setup_hook (attempt {attempt}): {e}")
+                if attempt < max_retries:
+                    await asyncio.sleep(retry_delay * attempt)
 
     async def on_ready(self):
         print(f'[Successfully Connected] Logged in as {self.user.name}')
@@ -6057,50 +6068,16 @@ async def on_ready():
         except Exception as e:
             print(f"[Startup] Failed to init discount cycle: {e}")
     asyncio.create_task(init_daily_offer())
-    # ---- FIXED: Command sync with retry logic AND guild sync ----
-    max_retries = 7  # Increased for reliability
-    retry_delay = 5
-    # Global sync
-    global_synced = False
-    for attempt in range(1, max_retries + 1):
-        try:
-            synced_global = await BOT.tree.sync()
-            print(f"📡 Successfully Synced {len(synced_global)} global Slash Commands (attempt {attempt}).")
-            global_synced = True
-            break
-        except Exception as e:
-            print(f"❌ Failed to sync global commands (attempt {attempt}): {e}")
-            if attempt < max_retries:
-                await asyncio.sleep(retry_delay * attempt)
-            else:
-                print("❌ Global command sync failed after all retries.")
-
-    # This bot defines its application commands globally. Clear only stale
-    # guild-scoped registrations left by older versions; do not copy globals
-    # into guild scope, which would create duplicate commands.
-    if global_synced:
-        for guild in BOT.guilds:
-            try:
-                BOT.tree.clear_commands(guild=guild)
-                await BOT.tree.sync(guild=guild)
-                print(f"  Cleared stale guild command registrations for {guild.name} ({guild.id}).")
-            except Exception as e:
-                print(f"  Failed to clear stale guild commands for {guild.id}: {e}")
-
-    # Guild sync (kept only as cleanup of legacy guild-scoped registrations)
+    # Global slash commands are synchronized in setup_hook, before gateway READY.
+    # Only remove legacy guild-scoped registrations here; never mirror global commands into guild scope.
     for guild in BOT.guilds:
-        for attempt in range(1, max_retries + 1):
-            try:
-                guild_cmds = await BOT.tree.sync(guild=discord.Object(id=guild.id))
-                print(f"  Synced {len(guild_cmds)} commands to guild {guild.name} ({guild.id}) (attempt {attempt}).")
-                break
-            except Exception as e:
-                print(f"  Failed to sync to guild {guild.id} (attempt {attempt}): {e}")
-                if attempt < max_retries:
-                    await asyncio.sleep(retry_delay * attempt)
-                else:
-                    print(f"  Failed to sync to guild {guild.id} after all retries.")
-    print("------ System Engines Active v9.3 (PostgreSQL, Async, Optimized, Bilingual UI, Persistent Hub, Discount Engine, Fixed Voice Tracking, Uncle Samson redesign, Enhanced Sync retry & guild sync) ------")
+        try:
+            BOT.tree.clear_commands(guild=guild)
+            await BOT.tree.sync(guild=discord.Object(id=guild.id))
+            print(f"  Cleared stale guild command registrations for {guild.name} ({guild.id}).")
+        except Exception as e:
+            print(f"  Failed to clear stale guild commands for {guild.id}: {e}")
+    print("------ System Engines Active v9.4 (PostgreSQL, Async, Optimized, Bilingual UI, Persistent Hub, Discount Engine, Fixed Voice Tracking, Uncle Samson redesign, Startup Command Sync) ------")
 
 # ==========================================
 # END OF FILE
