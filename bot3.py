@@ -17,6 +17,21 @@
 #   • Grouped code into clearly-labelled sections.
 # NO command names, signatures, permissions, cooldowns, DB schema,
 # business logic, UI, or behaviour were changed.
+# ------------------------------------------------------------
+# Surgical fixes applied on top of the refactor:
+#   ① clear_stale_guild_commands now uses BOT.http.bulk_upsert_guild_commands
+#      with an EMPTY list to truly wipe stale guild-scoped registrations,
+#      fixing CommandSignatureMismatch on /admin-wipe-user.
+#   ② New-member welcome bonus reduced so total = 1000 BLZ (users.balance
+#      DEFAULT) — previously the +1000 bonus gave 2000 total.
+#   ③ ShopDropdown label format changed to the requested display shape
+#      (💥Name - price <coin> / 💥<discount> Name - price (X% OFF) <coin>).
+#   ④ /trade now uses app_commands.choices for requested_item and offer,
+#      with an extra offer_quantity parameter; the choice values are
+#      converted to the existing "N item" / "N BLZ" string format.
+#   ⑤ New !remove-data prefix command (admin-only, with confirmation view)
+#      that DELETEs all user/bot data rows inside one transaction while
+#      preserving tables & schema.
 # ==========================================
 
 import discord
@@ -3872,14 +3887,24 @@ class ShopDropdown(discord.ui.Select):
             item_emoji = self.ITEM_EMOJIS.get(item_key, "🪙")
             base_price = self.price_cache.get(item_key, 1000)
             discounted, discount_percent = self.discounted_prices.get(item_key, (base_price, 0))
+            # Requested display format (per spec):
+            #   Normal:     💥Flashbang - 2000 <:coin23Photoroom:...>
+            #   Discounted: 💥<:6188700:...> Flashbang - 2000 (XX% OFF) <:coin23Photoroom:...>
+            # NOTE: Discord SelectOption renders the `emoji` field BEFORE the
+            # label and does not parse custom-emoji markup inside labels, so
+            # the trailing coin markup will appear as literal text. This is a
+            # platform limitation — functionality is preserved.
             if discount_percent > 0:
-                label = f"{item_emoji} {item_name} - {discounted} ({discount_percent}% OFF 🔥)"
+                label = (
+                    f"{item_emoji}{DISCOUNT_EMOJI} {item_name} - "
+                    f"{discounted} ({discount_percent}% OFF) {COIN_EMOJI}"
+                )
             else:
-                label = f"{item_emoji} {item_name} - {base_price}"
+                label = f"{item_emoji}{item_name} - {base_price} {COIN_EMOJI}"
             if len(label) > 100:
                 label = label[:97] + "..."
             options.append(
-                discord.SelectOption(label=label, value=item_key, emoji=COIN_PARTIAL)
+                discord.SelectOption(label=label, value=item_key)
             )
         super().__init__(
             placeholder="اختر أيتم أو رتبة للشراء... / Select an item or role to buy...",
@@ -5573,7 +5598,11 @@ async def on_member_join(member):
         await async_log_action(member.id, "JOIN_INVITE", f"Joined via invite from {inviter.name}")
         await async_log_action(inviter.id, "INVITER_REWARD", f"Rewarded for inviting {member.name}")
     else:
-        await async_update_balance(member.id, 1000, "welcome bonus")
+        # Welcome bonus reduced to 0 (was 1000) so a new non-invited member
+        # ends up with exactly 1000 BLZ — their starting balance from the
+        # `users.balance` DEFAULT constraint. Total welcome amount = 1000 BLZ.
+        # Existing members' balances are not touched.
+        await async_update_balance(member.id, 0, "welcome bonus")
 
 
 @BOT.event
@@ -6212,17 +6241,27 @@ async def is_admin_interaction(interaction: discord.Interaction) -> bool:
 
 async def clear_stale_guild_commands() -> list:
     """
-    Clears stale guild-scoped command registrations (which would otherwise
-    shadow / conflict with global commands). Returns a list of human-readable
-    results per guild.
+    Clears stale guild-scoped command registrations on Discord itself.
+
+    IMPORTANT: BOT.tree.sync(guild=...) pushes BOTH guild-scoped AND global
+    commands to the guild endpoint (per discord.py internals), so it does NOT
+    truly wipe the guild-scoped set. The only reliable way is to push an
+    EMPTY command list directly through the HTTP API. This fixes
+    CommandSignatureMismatch for /admin-wipe-user (and any other command whose
+    signature changed between bot versions) by ensuring no stale guild-scoped
+    registration shadows the current global one.
+
     Used by both on_ready and /sync-commands.
     """
     results = []
     for guild in BOT.guilds:
         try:
+            await BOT.http.bulk_upsert_guild_commands(
+                BOT.application_id, guild.id, []
+            )
+            # Keep the local tree consistent: nothing guild-scoped remains.
             BOT.tree.clear_commands(guild=guild)
-            cleared = await BOT.tree.sync(guild=discord.Object(id=guild.id))
-            results.append(f"{guild.name} ({guild.id}): cleared ({len(cleared)} guild cmds)")
+            results.append(f"{guild.name} ({guild.id}): cleared guild-scoped commands")
         except Exception as e:
             results.append(f"{guild.name} ({guild.id}): FAILED - {e}")
     return results
@@ -6246,16 +6285,54 @@ async def slash_commands_channel(interaction: discord.Interaction, channel: disc
 @BOT.tree.command(name="trade", description="طلب تداول مع عضو آخر / Request a trade with another member")
 @app_commands.describe(
     target="العضو المستهدف / Target member",
-    requested_item="الأيتم المطلوب (flash, shield, espresso, ticket, ghost, lucky_arrow, time_freeze, advanced_shield, espresso_basic, espresso_pro)",
+    requested_item="الأيتم المطلوب / Requested item",
     quantity="الكمية المطلوبة / Requested quantity",
-    offer="العرض (مثال: 500 BLZ أو 5 espresso أو 2 flash + 3 shield) / Offer (e.g., 500 BLZ or 5 espresso or 2 flash + 3 shield)",
+    offer="ما تعرضه / What you offer",
+    offer_quantity="كمية العرض (افتراضي 1) / Offer quantity (default 1)",
 )
-async def slash_trade(interaction: discord.Interaction, target: discord.Member,
-                     requested_item: str, quantity: int, offer: str):
+@app_commands.choices(
+    requested_item=[
+        app_commands.Choice(name="Flashbang", value="flashbang"),
+        app_commands.Choice(name="Shield", value="shield"),
+        app_commands.Choice(name="Espresso", value="espresso"),
+        app_commands.Choice(name="Espresso Pro", value="espresso_pro"),
+        app_commands.Choice(name="Ticket", value="ticket"),
+        app_commands.Choice(name="Ghost", value="ghost"),
+        app_commands.Choice(name="Lucky Arrow", value="lucky_arrow"),
+        app_commands.Choice(name="Time Freeze", value="time_freeze"),
+        app_commands.Choice(name="Advanced Shield", value="advanced_shield"),
+    ],
+    offer=[
+        app_commands.Choice(name="Flashbang", value="flashbang"),
+        app_commands.Choice(name="Shield", value="shield"),
+        app_commands.Choice(name="Espresso", value="espresso"),
+        app_commands.Choice(name="Espresso Pro", value="espresso_pro"),
+        app_commands.Choice(name="Ticket", value="ticket"),
+        app_commands.Choice(name="Ghost", value="ghost"),
+        app_commands.Choice(name="Lucky Arrow", value="lucky_arrow"),
+        app_commands.Choice(name="Time Freeze", value="time_freeze"),
+        app_commands.Choice(name="Advanced Shield", value="advanced_shield"),
+        app_commands.Choice(name="BLZ", value="BLZ"),
+    ],
+)
+async def slash_trade(
+    interaction: discord.Interaction,
+    target: discord.Member,
+    requested_item: app_commands.Choice[str],
+    quantity: int,
+    offer: app_commands.Choice[str],
+    offer_quantity: int = 1,
+):
     if not await ensure_user_registered(interaction):
         return
     await interaction.response.defer(ephemeral=True)
-    await initiate_trade(interaction, target, requested_item, quantity, offer)
+    # Convert the Choice value into the string format that initiate_trade
+    # already understands: "N item" or "N BLZ".
+    if offer.value == "BLZ":
+        offer_str = f"{offer_quantity} BLZ"
+    else:
+        offer_str = f"{offer_quantity} {offer.value}"
+    await initiate_trade(interaction, target, requested_item.value, quantity, offer_str)
 
 
 @BOT.tree.command(name="flash", description="استخدام فلاش على عضو / Use Flash on a member")
@@ -7184,6 +7261,111 @@ async def clear_effects(ctx, member: discord.Member):
         f"✅ تم تطهير جميع التأثيرات من {member.mention}!\n"
         f"✅ All effects cleared from {member.mention}!"
     )
+
+
+# ==========================================
+# !remove-data — Danger-zone: wipe all user & bot data
+# ==========================================
+
+# Tables whose DATA is wiped (schema is preserved). Steam-keys (bot prize
+# inventory) is cleared too because it is "data about the bot". Config,
+# blacklisted_channels, and hub bookkeeping are intentionally preserved as
+# bot settings, not user data.
+_REMOVE_DATA_TABLES = [
+    "cooldowns",
+    "daily_tasks",
+    "user_balance_history",
+    "user_daily_limits",
+    "logs_history",
+    "voice_tracking",
+    "joker_targets",
+    "active_effects",
+    "users",
+    "steam_keys",
+]
+
+
+class RemoveDataConfirmView(discord.ui.View):
+    def __init__(self, user_id: int):
+        super().__init__(timeout=60)
+        self.user_id = user_id
+
+    @discord.ui.button(
+        label="✅ تأكيد الحذف النهائي / Confirm Final Deletion",
+        style=discord.ButtonStyle.danger,
+    )
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True
+            )
+            return
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "❌ تحتاج صلاحيات Administrator.\n❌ Administrator permissions required.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            async with _db_pool.acquire() as conn:
+                async with conn.transaction():
+                    for table in _REMOVE_DATA_TABLES:
+                        await conn.execute(f"DELETE FROM {table}")
+            await interaction.followup.send(
+                "✅ تم حذف جميع البيانات (المستخدمين والبوت) بنجاح — الجداول والبنية سليمة.\n"
+                "✅ All data (users & bot) wiped successfully — tables & schema intact.",
+                ephemeral=True,
+            )
+            await async_log_action(
+                interaction.user.id, "REMOVE_ALL_DATA",
+                f"Wiped all data rows from: {', '.join(_REMOVE_DATA_TABLES)}",
+            )
+        except Exception as e:
+            await interaction.followup.send(
+                f"❌ فشل الحذف: {e}\n❌ Deletion failed: {e}", ephemeral=True
+            )
+        self.stop()
+
+    @discord.ui.button(
+        label="❌ إلغاء / Cancel",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "❌ هذا الزر ليس لك!\n❌ This button is not for you!", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "❌ تم إلغاء العملية.\n❌ Operation cancelled.", ephemeral=True
+        )
+        self.stop()
+
+
+@BOT.command(name="remove-data")
+@commands.has_permissions(administrator=True)
+async def remove_data_cmd(ctx):
+    embed = discord.Embed(
+        title="⚠️ تحذير خطير — حذف جميع البيانات / DANGER — Wipe All Data",
+        description=(
+            "⚠️ **تحذير!**\n"
+            "هذا الأمر سيقوم بحذف **جميع البيانات** المحفوظة في PostgreSQL:\n"
+            "• بيانات جميع أعضاء السيرفر (أرصدة، أدوات، رتب، مهام يومية، سجلات...)\n"
+            "• بيانات البوت (مخزون مفاتيح Steam...)\n"
+            "**الجداول والـSchema ستبقى سليمة، لكن البيانات ستفقد نهائيًا.**\n"
+            "**لا يمكن التراجع عن هذا الإجراء!**\n\n"
+            "⚠️ **WARNING!**\n"
+            "This will delete **ALL data** stored in PostgreSQL:\n"
+            "• All server members' data (balances, items, roles, daily tasks, logs...)\n"
+            "• Bot data (Steam key inventory...)\n"
+            "**Tables & schema are preserved, but data is permanently lost.**\n"
+            "**This action cannot be undone!**"
+        ),
+        color=discord.Color.dark_red(),
+    )
+    view = RemoveDataConfirmView(ctx.author.id)
+    await ctx.send(embed=embed, view=view)
 
 
 @BOT.command(name="add-key")
