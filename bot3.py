@@ -1,37 +1,26 @@
 # ==========================================
-# bot3.py – Final Refactored Version
+# bot3.py – Production Fixes (Round 2)
 # ------------------------------------------------------------
-# Refactoring scope (behaviour preserved 1:1):
-#   • Removed dead code (CustomBot.on_ready, run_async_db_operation,
-#     update_daily_offer / async_update_daily_offer,
-#     async_get_daily_offer, check_commands_channel).
-#   • Removed unused imports (BaseHTTPRequestHandler, HTTPServer,
-#     parse_qs, quote_plus, urlparse).
-#   • Extracted two helpers (reject_if_economy_banned,
-#     reject_if_shop_banned) used across ~20 call-sites.
-#   • Extracted clear_stale_guild_commands() used by both on_ready
-#     and /sync-commands.
-#   • Removed the stray `COMMIT` statement in init_db() (asyncpg
-#     auto-commits; the explicit COMMIT was a latent no-op / error).
-#   • Replaced bare `except: pass` with logged `except Exception`.
-#   • Grouped code into clearly-labelled sections.
-# NO command names, signatures, permissions, cooldowns, DB schema,
-# business logic, UI, or behaviour were changed.
-# ------------------------------------------------------------
-# Surgical fixes applied on top of the refactor:
-#   ① clear_stale_guild_commands now uses BOT.http.bulk_upsert_guild_commands
-#      with an EMPTY list to truly wipe stale guild-scoped registrations,
-#      fixing CommandSignatureMismatch on /admin-wipe-user.
-#   ② New-member welcome bonus reduced so total = 1000 BLZ (users.balance
-#      DEFAULT) — previously the +1000 bonus gave 2000 total.
-#   ③ ShopDropdown label format changed to the requested display shape
-#      (💥Name - price <coin> / 💥<discount> Name - price (X% OFF) <coin>).
-#   ④ /trade now uses app_commands.choices for requested_item and offer,
-#      with an extra offer_quantity parameter; the choice values are
-#      converted to the existing "N item" / "N BLZ" string format.
-#   ⑤ New !remove-data prefix command (admin-only, with confirmation view)
-#      that DELETEs all user/bot data rows inside one transaction while
-#      preserving tables & schema.
+# Fixes applied on top of the current code:
+#   ① /admin-wipe-user: clear_stale_guild_commands() truly wipes stale
+#      guild-scoped registrations via bulk_upsert_guild_commands with an
+#      EMPTY list before global sync.
+#   ② New prefix !admin-wipe-user shares the SAME wipe logic via
+#      _wipe_user_data() — no duplicated DB code.
+#   ③ GhostModal labels shortened to fit Discord's 45-char TextInput limit.
+#   ④ ShopDropdown uses emoji=COIN_PARTIAL (real Discord emoji) and
+#      Unicode emojis in the label; custom-emoji markup removed from labels
+#      so nothing renders as literal text.
+#   ⑤ /admin-transfer-coins DMs sender and receiver (bilingual); DM
+#      failure is swallowed so the transfer still completes.
+#   ⑥ Shop ban: automatic expiry and manual unban send DISTINCT bilingual
+#      DMs to the member.
+#   ⑦ Joker nickname no longer prefixes "[الملك المشاغب] ".
+#   ⑧ Flash expiration sends a bilingual DM when the 2-minute effect ends.
+#   ⑨ Smuggler purchase message includes <#1515452369121316895> channel link.
+#   ⑩ /user-profile embed reorganized (rank, total spent added; no data lost).
+#   ⑪ Admin slash commands use @app_commands.guild_only() so they never
+#      appear in DMs while remaining fully functional in guilds.
 # ==========================================
 
 import discord
@@ -52,11 +41,9 @@ from dotenv import load_dotenv
 import io
 from PIL import Image, ImageDraw, ImageFont
 
-# PostgreSQL (asyncpg) — SQLite removed
 import asyncpg
 from asyncpg import Pool, Connection
 
-# Flask for Render web service
 from flask import Flask
 
 load_dotenv(override=True, encoding='utf-8')
@@ -445,8 +432,6 @@ async def init_db():
 # ==========================================
 # Async convenience wrappers
 # ==========================================
-# These are thin adapters kept intentionally — call-sites rely on them.
-# Do NOT collapse without updating every call-site.
 
 async def async_get_price(item_key):
     return await get_price(item_key)
@@ -531,8 +516,6 @@ class CustomBot(commands.Bot):
         await init_db_pool()
         await init_db()
         print("[Database] PostgreSQL pool initialized and tables created.")
-        # Best-effort global sync at boot. Definitive sync happens in on_ready
-        # AFTER stale guild-scoped commands have been cleared.
         try:
             synced_global = await self.tree.sync()
             print(f"📡 Setup-hook best-effort global sync: {len(synced_global)} commands.")
@@ -787,11 +770,26 @@ async def is_shop_banned(user_id):
         ban_until = row['shop_banned_until']
         if ban_until and ban_until > datetime.now(timezone.utc).replace(tzinfo=None):
             return row['shop_ban_reason']
+        # Ban expired: clear and DM the member (bilingual) — best-effort.
         await conn.execute(
             "UPDATE users SET shop_banned_until = NULL, shop_ban_reason = NULL WHERE user_id = $1",
             user_id,
         )
-        return None
+    try:
+        user = BOT.get_user(user_id) or await BOT.fetch_user(user_id)
+        if user:
+            embed = discord.Embed(
+                title="✅ انتهت مدة حظر المتجر / Shop Ban Expired",
+                description=(
+                    "انتهت مدة حظرك من المتجر. يمكنك الآن استخدام المتجر مجددًا.\n\n"
+                    "Your shop ban has expired. You can use the shop again."
+                ),
+                color=discord.Color.green(),
+            )
+            await user.send(embed=embed)
+    except Exception:
+        pass
+    return None
 
 
 async def is_economy_banned(user_id):
@@ -857,27 +855,18 @@ async def ensure_user_registered(interaction, ephemeral=True):
 
 
 # ==========================================
-# Interaction guard helpers (extracted duplicates)
+# Interaction guard helpers
 # ==========================================
 
 async def reject_if_economy_banned(interaction_or_ctx, send_callable=None):
-    """
-    Returns the ban reason (str) if the caller is economy-banned, otherwise None.
-    `send_callable` is an async function used to deliver the rejection message.
-    If not given, uses interaction.response.send_message when not deferred,
-    else interaction.followup.send.
-    """
     user_id = getattr(interaction_or_ctx, "user", None) or interaction_or_ctx.author
     ban_reason = await async_is_economy_banned(user_id.id)
     if not ban_reason:
         return None
-
     msg = f"❌ محظور اقتصادياً: {ban_reason}\n❌ Economy banned: {ban_reason}"
-
     if send_callable is not None:
         await send_callable(msg)
         return ban_reason
-
     interaction = interaction_or_ctx
     if not interaction.response.is_done():
         await interaction.response.send_message(msg, ephemeral=True)
@@ -891,13 +880,10 @@ async def reject_if_shop_banned(interaction_or_ctx, send_callable=None):
     ban_reason = await async_is_shop_banned(user_id.id)
     if not ban_reason:
         return None
-
     msg = f"❌ أنت محظور مؤقتاً من استخدام المتجر! السبب: {ban_reason}\n❌ You are temporarily banned from using the shop! Reason: {ban_reason}"
-
     if send_callable is not None:
         await send_callable(msg)
         return ban_reason
-
     interaction = interaction_or_ctx
     if not interaction.response.is_done():
         await interaction.response.send_message(msg, ephemeral=True)
@@ -948,7 +934,7 @@ print("[Flask] Started on 0.0.0.0:{}".format(os.getenv("PORT", 5000)))
 
 
 # ==========================================
-# Localization (Arabic-only by design)
+# Localization
 # ==========================================
 
 async def get_lang(guild_id=None):
@@ -966,18 +952,14 @@ def get_lang_sync(guild_id=None):
 async def set_hub_message_id(message_id):
     await set_config_int("hub_message_id", int(message_id))
 
-
 async def get_hub_message_id():
     return await get_config_int("hub_message_id")
-
 
 async def get_hub_channel_id():
     return await get_config_int("hub_channel_id")
 
-
 async def set_hub_channel_id(channel_id):
     await set_config_int("hub_channel_id", int(channel_id))
-
 
 async def is_protected_hub_message(channel_id, message_id):
     try:
@@ -1155,7 +1137,9 @@ async def build_inventory_message(user_id, guild_id=None, lang="en"):
     for effect_type, expire_time in rows:
         if now < expire_time:
             label = ROLE_EFFECT_DISPLAY.get(effect_type, effect_type)
-            role_lines.append(f"- {label} (ينتهي {expire_time} UTC)\n- {label} (expires {expire_time} UTC)")
+            remaining = int((expire_time - now).total_seconds())
+            mins = max(1, remaining // 60)
+            role_lines.append(f"- {label} ({mins} min left)")
     if kamikaze_uses and kamikaze_uses > 0:
         role_lines.append(f"- 💣 المفجّر ({kamikaze_uses} استخدامات متبقية)\n- 💣 Kamikaze ({kamikaze_uses} uses left)")
     if role_lines:
@@ -1194,6 +1178,12 @@ async def send_temporary_dm(user, embed=None, view=None, duration=None, file=Non
 
 
 async def schedule_smuggler_role_removal(member: discord.Member, guild_id: int, expire_at: datetime):
+    """
+    Best-effort early-warning DM + late-stage removal. The authoritative
+    expiration handler is check_expired_effects() which reads the DB and is
+    restart-safe. This function is only kept as a soft backstop with an
+    early 10-minute warning.
+    """
     delay = max(0, (expire_at - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds())
     if delay > 600:
         await asyncio.sleep(delay - 600)
@@ -1205,6 +1195,8 @@ async def schedule_smuggler_role_removal(member: discord.Member, guild_id: int, 
     else:
         await asyncio.sleep(delay)
 
+    # Safety re-check against DB: only remove if the CURRENT stored expiry is
+    # in the past (i.e., no newer renewal has extended the role).
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT expire_time FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler')",
@@ -1451,8 +1443,9 @@ async def build_advanced_inventory(user_id, guild_id=None, lang="en"):
     for effect_type, expire in rows:
         if now < expire:
             label = ROLE_EFFECT_DISPLAY.get(effect_type, effect_type)
-            time_left = int((expire - now).total_seconds() / 60)
-            categories["👑 رتب / Roles"].append(f"{label} ({time_left} min left)")
+            secs_left = int((expire - now).total_seconds())
+            mins_left = max(1, secs_left // 60)
+            categories["👑 رتب / Roles"].append(f"{label} ({mins_left} min left)")
 
     for category, items in categories.items():
         if items:
@@ -2692,7 +2685,6 @@ class TradeResponseView(discord.ui.View):
 
             async with db_lock:
                 async with _db_pool.acquire() as conn:
-                    # Re-validate sender's items
                     for col, qty in data['offer_items'].items():
                         row = await conn.fetchrow(f"SELECT {col} FROM users WHERE user_id = $1", data['sender_id'])
                         have = row[col] if row else 0
@@ -3185,20 +3177,23 @@ async def send_ghost_message(interaction: discord.Interaction, message: str,
 
 class GhostModal(discord.ui.Modal):
     def __init__(self):
-        super().__init__(title="👻 همس الشبح الخفي / Ghost Whisper")
+        super().__init__(title="👻 همس الشبح / Ghost Whisper")
+        # Discord enforces 1..45 chars on TextInput.label. Labels below are
+        # intentionally short (≤ 45 chars) — the previous media label was 49
+        # chars and was rejected with HTTP 400 / error code 50035.
         self.msg_input = discord.ui.TextInput(
-            label="الرسالة المجهولة / Anonymous message",
+            label="Anonymous message / الرسالة",
             style=discord.TextStyle.long, required=True,
         )
         self.add_item(self.msg_input)
         self.channel_input = discord.ui.TextInput(
-            label="ID القناة (اختياري) / Channel ID (optional)",
+            label="Channel ID (optional)",
             required=False,
             placeholder="اترك فارغاً للقناة الافتراضية / Leave empty for default",
         )
         self.add_item(self.channel_input)
         self.media_input = discord.ui.TextInput(
-            label="رابط صورة/فيديو (اختياري) / Media link (optional)",
+            label="Media link (optional)",
             required=False, placeholder="https://...",
         )
         self.add_item(self.media_input)
@@ -3323,15 +3318,15 @@ class TransferCoinsModal(discord.ui.Modal):
     def __init__(self):
         super().__init__(title="💸 إرسال العملات / Transfer Coins")
         self.username_input = discord.ui.TextInput(
-            label="Username للمستلم / Recipient Username",
+            label="Recipient / المستلم",
             style=discord.TextStyle.short, required=True,
         )
         self.amount_input = discord.ui.TextInput(
-            label="Amount للمبلغ / Amount",
+            label="Amount / المبلغ",
             style=discord.TextStyle.short, required=True,
         )
         self.reason_input = discord.ui.TextInput(
-            label="السبب / Reason (Required)",
+            label="Reason / السبب",
             style=discord.TextStyle.long, required=True,
         )
         self.add_item(self.username_input)
@@ -3374,15 +3369,15 @@ class BirthdayGiftModal(discord.ui.Modal):
     def __init__(self):
         super().__init__(title="🎁 هدية عيد الميلاد / Birthday Gift")
         self.username_input = discord.ui.TextInput(
-            label="Username للمستلم / Recipient Username",
+            label="Recipient / المستلم",
             style=discord.TextStyle.short, required=True,
         )
         self.amount_input = discord.ui.TextInput(
-            label="Amount للمبلغ / Amount",
+            label="Amount / المبلغ",
             style=discord.TextStyle.short, required=True,
         )
         self.message_input = discord.ui.TextInput(
-            label="رسالة اختيارية / Optional message",
+            label="Message / رسالة",
             style=discord.TextStyle.long, required=False,
         )
         self.add_item(self.username_input)
@@ -3586,13 +3581,13 @@ class UncleShamshonCancelConfirmView(discord.ui.View):
 
 class UncleShamshonAnswerModal(discord.ui.Modal):
     def __init__(self, user_id, mood, question_ar, question_en):
-        super().__init__(title="🎭 العم شمشون يسألك / Uncle Samson asks you")
+        super().__init__(title="🎭 Uncle Samson / العم شمشون")
         self.user_id = user_id
         self.mood = mood
         self.question_ar = question_ar
         self.question_en = question_en
         self.answer_input = discord.ui.TextInput(
-            label="أجب على السؤال / Answer the question",
+            label="Answer / أجب على السؤال",
             style=discord.TextStyle.long, required=True,
             placeholder="اكتب إجابتك هنا... / Write your answer here...",
         )
@@ -3887,24 +3882,24 @@ class ShopDropdown(discord.ui.Select):
             item_emoji = self.ITEM_EMOJIS.get(item_key, "🪙")
             base_price = self.price_cache.get(item_key, 1000)
             discounted, discount_percent = self.discounted_prices.get(item_key, (base_price, 0))
-            # Requested display format (per spec):
-            #   Normal:     💥Flashbang - 2000 <:coin23Photoroom:...>
-            #   Discounted: 💥<:6188700:...> Flashbang - 2000 (XX% OFF) <:coin23Photoroom:...>
-            # NOTE: Discord SelectOption renders the `emoji` field BEFORE the
-            # label and does not parse custom-emoji markup inside labels, so
-            # the trailing coin markup will appear as literal text. This is a
-            # platform limitation — functionality is preserved.
+            # Discord SelectOption renders the `emoji` field (a single
+            # PartialEmoji) BEFORE the label and does NOT parse custom-emoji
+            # markup inside labels — markup would appear as literal text.
+            # Therefore: the coin is set via `emoji=` (renders as the real
+            # coin glyph), while the label uses Unicode emojis + the numeric
+            # price + the discount tag. This is the closest Discord-compatible
+            # shape to the requested display.
             if discount_percent > 0:
                 label = (
-                    f"{item_emoji}{DISCOUNT_EMOJI} {item_name} - "
-                    f"{discounted} ({discount_percent}% OFF) {COIN_EMOJI}"
+                    f"{item_emoji} {item_name} - {discounted} "
+                    f"({discount_percent}% OFF 🔥)"
                 )
             else:
-                label = f"{item_emoji}{item_name} - {base_price} {COIN_EMOJI}"
+                label = f"{item_emoji} {item_name} - {base_price}"
             if len(label) > 100:
                 label = label[:97] + "..."
             options.append(
-                discord.SelectOption(label=label, value=item_key)
+                discord.SelectOption(label=label, value=item_key, emoji=COIN_PARTIAL)
             )
         super().__init__(
             placeholder="اختر أيتم أو رتبة للشراء... / Select an item or role to buy...",
@@ -4146,10 +4141,17 @@ async def process_shop_purchase_execute(interaction, item, quantity, total_price
                         await interaction.user.add_roles(r)
                 except Exception:
                     pass
+                # Soft backstop with 10-minute warning; the authoritative
+                # expiry is handled by check_expired_effects() (DB-driven).
                 asyncio.create_task(
                     schedule_smuggler_role_removal(interaction.user, interaction.guild.id, expire_dt)
                 )
-                msg = "🕵️ تم شراء رتبة المهرب لمدة 45 دقيقة!\n🕵️ Smuggler role bought for 45 minutes!"
+                msg = (
+                    f"🕵️ تم شراء رتبة المهرب لمدة 45 دقيقة!\n"
+                    f"توجه إلى روم <#{SMUGGLER_CHANNEL_ID}> للاستفادة من الرتبة.\n\n"
+                    f"🕵️ Smuggler role bought for 45 minutes!\n"
+                    f"Head to <#{SMUGGLER_CHANNEL_ID}> to use it."
+                )
             elif item == "kamikaze_role":
                 await conn.execute(
                     "UPDATE users SET kamikaze_uses = kamikaze_uses + $1 WHERE user_id = $2",
@@ -4244,12 +4246,12 @@ async def process_shop_purchase_execute(interaction, item, quantity, total_price
 
 
 # ==========================================
-# Edit Panel Modal (Info text)
+# Edit Panel Modals
 # ==========================================
 
 class EditPanelModal(discord.ui.Modal):
     def __init__(self, initial_ar, initial_en):
-        super().__init__(title="Edit Hub Info & Items Description")
+        super().__init__(title="Edit Hub Info")
         self.ar = discord.ui.TextInput(
             label="Info Arabic", style=discord.TextStyle.long,
             required=False, default=initial_ar, max_length=4000,
@@ -4299,12 +4301,12 @@ class ControlPanelInfoModal(discord.ui.Modal):
     def __init__(self, initial_ar, initial_en):
         super().__init__(title="نص لوحة التحكم / CP Text")
         self.ar = discord.ui.TextInput(
-            label="النص العربي / Arabic Text",
+            label="Arabic / النص العربي",
             style=discord.TextStyle.long,
             required=False, default=initial_ar, max_length=4000,
         )
         self.en = discord.ui.TextInput(
-            label="النص الإنجليزي / English Text",
+            label="English / النص الإنجليزي",
             style=discord.TextStyle.long,
             required=False, default=initial_en, max_length=4000,
         )
@@ -5247,11 +5249,11 @@ class ItemsSubMenuView(discord.ui.View):
 
 class LuckyArrowTargetModal(discord.ui.Modal):
     def __init__(self, user_id, guild_id):
-        super().__init__(title="🎯 استهداف بسهم الحظ / Target Lucky Arrow")
+        super().__init__(title="🎯 Target Lucky Arrow")
         self.user_id = user_id
         self.guild_id = guild_id
         self.target_input = discord.ui.TextInput(
-            label="اسم المستخدم المستهدف / Target username",
+            label="Target username / اسم المستخدم",
             required=True, placeholder="اكتب اسم المستخدم / Enter username",
         )
         self.add_item(self.target_input)
@@ -5275,11 +5277,11 @@ class LuckyArrowTargetModal(discord.ui.Modal):
 
 class TimeFreezeTargetModal(discord.ui.Modal):
     def __init__(self, user_id, guild_id):
-        super().__init__(title="⏳ تجميد الوقت / Time Freeze Target")
+        super().__init__(title="⏳ Time Freeze Target")
         self.user_id = user_id
         self.guild_id = guild_id
         self.target_input = discord.ui.TextInput(
-            label="اسم المستخدم المستهدف / Target username",
+            label="Target username / اسم المستخدم",
             required=True, placeholder="اكتب اسم المستخدم / Enter username",
         )
         self.add_item(self.target_input)
@@ -5598,10 +5600,8 @@ async def on_member_join(member):
         await async_log_action(member.id, "JOIN_INVITE", f"Joined via invite from {inviter.name}")
         await async_log_action(inviter.id, "INVITER_REWARD", f"Rewarded for inviting {member.name}")
     else:
-        # Welcome bonus reduced to 0 (was 1000) so a new non-invited member
-        # ends up with exactly 1000 BLZ — their starting balance from the
-        # `users.balance` DEFAULT constraint. Total welcome amount = 1000 BLZ.
-        # Existing members' balances are not touched.
+        # Welcome bonus reduced to 0 so a new non-invited member ends up with
+        # exactly 1000 BLZ — their starting balance from `users.balance` DEFAULT.
         await async_update_balance(member.id, 0, "welcome bonus")
 
 
@@ -5697,6 +5697,19 @@ async def check_expired_effects():
                                     await member.move_to(original_channel, reason="Flashbang unmute fallback")
                                 except Exception:
                                     pass
+                        # Notify the member that the flash effect has ended.
+                        try:
+                            dm_embed = discord.Embed(
+                                title="💥 انتهى مفعول الفلاش / Flash Effect Ended",
+                                description=(
+                                    "انتهى مفعول الفلاش، ويمكنك الآن الكلام والتفاعل من جديد.\n\n"
+                                    "The Flash effect has ended. You can now speak and interact again."
+                                ),
+                                color=discord.Color.green(),
+                            )
+                            await member.send(embed=dm_embed)
+                        except Exception:
+                            pass
                         if extra_data:
                             try:
                                 data = json.loads(extra_data)
@@ -6130,7 +6143,8 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
             )
             return
 
-        troll_nick = f"[الملك المشاغب] {new_funny_name}"[:32]
+        # Nickname = the funny name chosen by the Joker, WITHOUT any prefix.
+        troll_nick = new_funny_name[:32]
         expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=4)
         try:
             await member.edit(nick=troll_nick, reason="Trolled by The Joker!")
@@ -6229,6 +6243,18 @@ async def trade_cmd(ctx, member: discord.Member, item_name: str, amount: int = 1
 # ==========================================
 
 async def is_admin_interaction(interaction: discord.Interaction) -> bool:
+    # Admin commands are guild-only (see @app_commands.guild_only decorators
+    # below), but we still guard here in case a DM interaction slips through.
+    if interaction.guild is None:
+        try:
+            await interaction.response.send_message(
+                "❌ This command can only be used in a server.\n"
+                "❌ هذا الأمر متاح فقط داخل السيرفر.",
+                ephemeral=True,
+            )
+        except Exception:
+            pass
+        return False
     if not interaction.user.guild_permissions.administrator:
         await interaction.response.send_message(
             "❌ هذا الأمر يتطلب صلاحيات Administrator.\n"
@@ -6243,15 +6269,11 @@ async def clear_stale_guild_commands() -> list:
     """
     Clears stale guild-scoped command registrations on Discord itself.
 
-    IMPORTANT: BOT.tree.sync(guild=...) pushes BOTH guild-scoped AND global
-    commands to the guild endpoint (per discord.py internals), so it does NOT
-    truly wipe the guild-scoped set. The only reliable way is to push an
-    EMPTY command list directly through the HTTP API. This fixes
-    CommandSignatureMismatch for /admin-wipe-user (and any other command whose
-    signature changed between bot versions) by ensuring no stale guild-scoped
-    registration shadows the current global one.
-
-    Used by both on_ready and /sync-commands.
+    BOT.tree.sync(guild=...) alone re-pushes the global set into the guild
+    endpoint and does NOT reliably remove stale guild-scoped registrations.
+    The only true wipe is to PUT an EMPTY command list to the guild-commands
+    endpoint via the HTTP API. This fixes CommandSignatureMismatch on
+    /admin-wipe-user and stale CommandNotFound entries.
     """
     results = []
     for guild in BOT.guilds:
@@ -6259,7 +6281,6 @@ async def clear_stale_guild_commands() -> list:
             await BOT.http.bulk_upsert_guild_commands(
                 BOT.application_id, guild.id, []
             )
-            # Keep the local tree consistent: nothing guild-scoped remains.
             BOT.tree.clear_commands(guild=guild)
             results.append(f"{guild.name} ({guild.id}): cleared guild-scoped commands")
         except Exception as e:
@@ -6267,9 +6288,59 @@ async def clear_stale_guild_commands() -> list:
     return results
 
 
-@BOT.tree.command(name="commands-channel", description="تعيين القناة المخصصة لأوامر السلاكش (Admin only) / Set the designated slash commands channel (Admin only)")
+async def _wipe_user_data(user_id: int) -> bool:
+    """
+    Shared wipe logic used by both /admin-wipe-user and !admin-wipe-user.
+    Returns True if a user row existed and was wiped, False if not found.
+    """
+    async with _db_pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT user_id FROM users WHERE user_id = $1", user_id)
+        if not row:
+            return False
+    async with db_lock:
+        async with _db_pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """UPDATE users SET balance = 0, flashbang_count = 0, shield_count = 0,
+                                      espresso_count = 0, ticket_count = 0, ghost_count = 0, kamikaze_uses = 0,
+                                      joker_trolls = 0, lucky_arrow_count = 0, time_freeze_count = 0,
+                                      advanced_shield_count = 0, espresso_pro_count = 0
+                                      WHERE user_id = $1""",
+                    user_id,
+                )
+    try:
+        user = await BOT.fetch_user(user_id)
+        if user:
+            await user.send(
+                "🔒 تم مسح جميع بياناتك الاقتصادية بواسطة المدير.\n"
+                "🔒 Your economic data has been wiped by an admin."
+            )
+    except Exception:
+        pass
+    return True
+
+
+@BOT.command(name="admin-wipe-user")
+@commands.has_permissions(administrator=True)
+async def prefix_wipe_user(ctx, user_id: int):
+    wiped = await _wipe_user_data(user_id)
+    if not wiped:
+        await ctx.send(
+            f"❌ المستخدم ذو المعرف `{user_id}` غير موجود في قاعدة البيانات.\n"
+            f"❌ User with ID `{user_id}` not found in database."
+        )
+        return
+    await ctx.send(
+        f"✅ تم مسح بيانات المستخدم ذو المعرف `{user_id}`!\n"
+        f"✅ Wiped data for user ID `{user_id}`!"
+    )
+    await async_log_action(ctx.author.id, "ADMIN_WIPE_USER", f"مسح بيانات المستخدم {user_id}")
+
+
+@BOT.tree.command(name="commands-channel", description="تعيين القناة المخصصة لأوامر السلاكش (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(channel="القناة التي سيُسمح فيها باستخدام الأوامر التفاعلية / The channel where interactive commands will be allowed")
+@app_commands.guild_only()
+@app_commands.describe(channel="القناة المخصصة للأوامر / The commands channel")
 async def slash_commands_channel(interaction: discord.Interaction, channel: discord.TextChannel):
     if not await is_admin_interaction(interaction):
         return
@@ -6326,8 +6397,6 @@ async def slash_trade(
     if not await ensure_user_registered(interaction):
         return
     await interaction.response.defer(ephemeral=True)
-    # Convert the Choice value into the string format that initiate_trade
-    # already understands: "N item" or "N BLZ".
     if offer.value == "BLZ":
         offer_str = f"{offer_quantity} BLZ"
     else:
@@ -6347,8 +6416,8 @@ async def slash_flash(interaction: discord.Interaction, target: discord.Member):
 @BOT.tree.command(name="ghost", description="إرسال رسالة مجهولة (شبح) / Send an anonymous message (Ghost)")
 @app_commands.describe(
     message="الرسالة المجهولة / Anonymous message",
-    channel="القناة (اختياري - تترك فارغة للقناة الافتراضية) / Channel (optional - leave empty for default)",
-    media="رابط صورة أو فيديو (اختياري) / Image or video link (optional)",
+    channel="القناة (اختياري) / Channel (optional)",
+    media="رابط صورة أو فيديو (اختياري) / Media link (optional)",
 )
 async def slash_ghost(interaction: discord.Interaction, message: str,
                      channel: discord.TextChannel = None, media: str = None):
@@ -6363,7 +6432,7 @@ async def slash_ghost(interaction: discord.Interaction, message: str,
     app_commands.Choice(name="Espresso", value="espresso"),
     app_commands.Choice(name="Espresso Pro", value="espresso_pro"),
 ])
-@app_commands.describe(type="اختر النوع (اختياري - يترك فارغاً للاختيار التلقائي) / Choose type (optional - leave empty for auto)")
+@app_commands.describe(type="اختر النوع (اختياري) / Choose type (optional)")
 async def slash_espresso(interaction: discord.Interaction, type: app_commands.Choice[str] = None):
     if not await ensure_user_registered(interaction):
         return
@@ -6394,8 +6463,9 @@ async def slash_blz_transfer(interaction: discord.Interaction, target: discord.M
     await transfer_coins(interaction, target, amount, reason)
 
 
-@BOT.tree.command(name="edit-info-ar", description="تعديل النص العربي لقسم INFO للمستخدمين (Admin only) / Edit the Arabic user INFO text (Admin only)")
+@BOT.tree.command(name="edit-info-ar", description="تعديل النص العربي لقسم INFO (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def edit_info_ar(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
@@ -6404,8 +6474,9 @@ async def edit_info_ar(interaction: discord.Interaction):
     await interaction.response.send_modal(modal)
 
 
-@BOT.tree.command(name="edit-info-en", description="تعديل النص الإنجليزي لقسم INFO للمستخدمين (Admin only) / Edit the English user INFO text (Admin only)")
+@BOT.tree.command(name="edit-info-en", description="تعديل النص الإنجليزي لقسم INFO (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def edit_info_en(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
@@ -6414,8 +6485,9 @@ async def edit_info_en(interaction: discord.Interaction):
     await interaction.response.send_modal(modal)
 
 
-@BOT.tree.command(name="edit-info-cp-ar", description="تحرير نص لوحة التحكم الرئيسية (Admin only) / Edit main Control Panel text (Admin only)")
+@BOT.tree.command(name="edit-info-cp-ar", description="تحرير نص لوحة التحكم الرئيسية (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def edit_info_cp_ar(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
@@ -6425,8 +6497,9 @@ async def edit_info_cp_ar(interaction: discord.Interaction):
     await interaction.response.send_modal(modal)
 
 
-@BOT.tree.command(name="sync-commands", description="إعادة مزامنة الأوامر السلاكش يدوياً (Admin only) / Manually sync slash commands (Admin only)")
+@BOT.tree.command(name="sync-commands", description="إعادة مزامنة الأوامر يدوياً (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def sync_commands(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
@@ -6449,8 +6522,9 @@ async def sync_commands(interaction: discord.Interaction):
         )
 
 
-@BOT.tree.command(name="complete-task", description="إكمال المهمة اليومية لعضو (Admin only) / Complete a member's daily task (Admin only)")
+@BOT.tree.command(name="complete-task", description="إكمال المهمة اليومية لعضو (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(member="العضو المستهدف / Target member")
 async def slash_complete_task(interaction: discord.Interaction, member: discord.Member):
     if not await is_admin_interaction(interaction):
@@ -6506,9 +6580,10 @@ async def slash_complete_task(interaction: discord.Interaction, member: discord.
     )
 
 
-@BOT.tree.command(name="lucky-box-price", description="تعديل سعر صندوق الحظ (Admin only) / Set Lucky Box price (Admin only)")
+@BOT.tree.command(name="lucky-box-price", description="تعديل سعر صندوق الحظ (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(price="السعر الجديد بالعملات / New price in coins")
+@app_commands.guild_only()
+@app_commands.describe(price="السعر الجديد / New price")
 async def lucky_box_price(interaction: discord.Interaction, price: int):
     if not await is_admin_interaction(interaction):
         return
@@ -6526,25 +6601,26 @@ async def lucky_box_price(interaction: discord.Interaction, price: int):
     await async_log_action(interaction.user.id, "LUCKY_BOX_PRICE", f"Set price to {price}")
 
 
-@BOT.tree.command(name="uncle-samson", description="إدارة إعدادات العم شمشون (Admin only) / Manage Uncle Samson settings (Admin only)")
+@BOT.tree.command(name="uncle-samson", description="إدارة إعدادات العم شمشون (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def uncle_samson(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
 
     class UncleSamsonSettingsModal(discord.ui.Modal):
         def __init__(self):
-            super().__init__(title="⚙️ إعدادات العم شمشون / Uncle Samson Settings")
-            self.angry_prob = discord.ui.TextInput(label="نسبة الغضب % (Angry %)", default="20", required=True)
-            self.normal_prob = discord.ui.TextInput(label="نسبة العادي % (Normal %)", default="45", required=True)
-            self.happy_prob = discord.ui.TextInput(label="نسبة السعيد % (Happy %)", default="35", required=True)
-            self.angry_penalty = discord.ui.TextInput(label="غرامة الغضب (Angry penalty)", default="200", required=True)
-            self.angry_penalty_chance = discord.ui.TextInput(label="فرصة الغرامة % (Penalty chance %)", default="60", required=True)
-            self.angry_forgive_chance = discord.ui.TextInput(label="فرصة العفو % (Forgive chance %)", default="40", required=True)
-            self.normal_like_chance = discord.ui.TextInput(label="فرصة الإعجاب % (Normal like %)", default="50", required=True)
-            self.normal_reject_chance = discord.ui.TextInput(label="فرصة الرفض % (Normal reject %)", default="50", required=True)
-            self.normal_rewards = discord.ui.TextInput(label="مكافآت العادي (Normal rewards)", default="400,500,600,700,800", required=True)
-            self.happy_rewards = discord.ui.TextInput(label="مكافآت السعيد (Happy rewards)", default="1000,1500,Flashbang,Shield,X4 Ticket", required=True)
+            super().__init__(title="⚙️ Uncle Samson Settings")
+            self.angry_prob = discord.ui.TextInput(label="Angry %", default="20", required=True)
+            self.normal_prob = discord.ui.TextInput(label="Normal %", default="45", required=True)
+            self.happy_prob = discord.ui.TextInput(label="Happy %", default="35", required=True)
+            self.angry_penalty = discord.ui.TextInput(label="Angry penalty", default="200", required=True)
+            self.angry_penalty_chance = discord.ui.TextInput(label="Penalty chance %", default="60", required=True)
+            self.angry_forgive_chance = discord.ui.TextInput(label="Forgive chance %", default="40", required=True)
+            self.normal_like_chance = discord.ui.TextInput(label="Normal like %", default="50", required=True)
+            self.normal_reject_chance = discord.ui.TextInput(label="Normal reject %", default="50", required=True)
+            self.normal_rewards = discord.ui.TextInput(label="Normal rewards", default="400,500,600,700,800", required=True)
+            self.happy_rewards = discord.ui.TextInput(label="Happy rewards", default="1000,1500,Flashbang,Shield,X4 Ticket", required=True)
             for item in [
                 self.angry_prob, self.normal_prob, self.happy_prob,
                 self.angry_penalty, self.angry_penalty_chance, self.angry_forgive_chance,
@@ -6608,9 +6684,9 @@ async def uncle_samson(interaction: discord.Interaction):
     await interaction.response.send_modal(modal)
 
 
-@BOT.tree.command(name="edit-bday-image", description="تغيير صورة هدية عيد الميلاد (Admin only) / Change birthday gift image (Admin only)")
+@BOT.tree.command(name="edit-bday-image", description="تغيير صورة هدية عيد الميلاد (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@commands.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def edit_bday_image(interaction: discord.Interaction, image_url: str):
     if not await is_admin_interaction(interaction):
         return
@@ -6619,9 +6695,9 @@ async def edit_bday_image(interaction: discord.Interaction, image_url: str):
     await interaction.followup.send("✅ تم تحديث الصورة!\n✅ Image updated!", ephemeral=True)
 
 
-@BOT.tree.command(name="edit-bday-message", description="تعديل نص رسالة B-day gift (Admin only) / Edit B-day gift message (Admin only)")
+@BOT.tree.command(name="edit-bday-message", description="تعديل نص رسالة B-day gift (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@commands.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def edit_bday_message(interaction: discord.Interaction, new_text: str):
     if not await is_admin_interaction(interaction):
         return
@@ -6630,9 +6706,9 @@ async def edit_bday_message(interaction: discord.Interaction, new_text: str):
     await interaction.followup.send("✅ تم تحديث الرسالة!\n✅ Message updated!", ephemeral=True)
 
 
-@BOT.tree.command(name="edit-lucky-box", description="تعديل نسب Lucky Box (Admin only) / Edit Lucky Box odds (Admin only)")
+@BOT.tree.command(name="edit-lucky-box", description="تعديل نسب Lucky Box (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@commands.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def edit_lucky_box(interaction: discord.Interaction, common_percent: int,
                         rare_percent: int, uncle_percent: int, legendary_percent: int):
     if not await is_admin_interaction(interaction):
@@ -6652,10 +6728,10 @@ async def edit_lucky_box(interaction: discord.Interaction, common_percent: int,
     )
 
 
-@BOT.tree.command(name="admin-lottery-odds", description="تعديل نسب اليانصيب (Admin only) / Edit lottery odds (Admin only)")
+@BOT.tree.command(name="admin-lottery-odds", description="تعديل نسب اليانصيب (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(win_percent="نسبة الفوز 0-100 / Win percentage 0-100")
-@commands.has_permissions(administrator=True)
 async def admin_lottery_odds(interaction: discord.Interaction,
                             win_percent: app_commands.Range[int, 0, 100]):
     if not await is_admin_interaction(interaction):
@@ -6669,9 +6745,9 @@ async def admin_lottery_odds(interaction: discord.Interaction,
     )
 
 
-@BOT.tree.command(name="edit-earning-rates", description="تعديل مكسب الأعضاء (Admin only) / Edit member earning rates (Admin only)")
+@BOT.tree.command(name="edit-earning-rates", description="تعديل مكسب الأعضاء (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@commands.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def edit_earning_rates(interaction: discord.Interaction, message_reward: int,
                             voice_reward: int, interaction_reward: int,
                             image_reward: int, video_reward: int):
@@ -6686,8 +6762,9 @@ async def edit_earning_rates(interaction: discord.Interaction, message_reward: i
     await interaction.followup.send("✅ تم تحديث المكاسب!\n✅ Rates updated!", ephemeral=True)
 
 
-@BOT.tree.command(name="admin-set-daily-offer", description="تعيين عرض اليوم (Admin only) / Set daily offer (Admin only)")
+@BOT.tree.command(name="admin-set-daily-offer", description="تعيين عرض اليوم (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(item="اسم الأيتم / Item name", discount="نسبة الخصم 0-50 / Discount percentage 0-50")
 @app_commands.choices(item=[
     app_commands.Choice(name="Flashbang", value="flashbang"),
@@ -6701,7 +6778,6 @@ async def edit_earning_rates(interaction: discord.Interaction, message_reward: i
     app_commands.Choice(name="Espresso Basic", value="espresso_basic"),
     app_commands.Choice(name="Espresso Pro", value="espresso_pro"),
 ])
-@commands.has_permissions(administrator=True)
 async def admin_set_daily_offer(interaction: discord.Interaction,
                                item: app_commands.Choice[str],
                                discount: app_commands.Range[int, 0, 50]):
@@ -6723,8 +6799,9 @@ async def admin_set_daily_offer(interaction: discord.Interaction,
     )
 
 
-@BOT.tree.command(name="admin-set-daily-limit", description="تعيين حد الشراء اليومي (Admin only) / Set daily purchase limit (Admin only)")
+@BOT.tree.command(name="admin-set-daily-limit", description="تعيين حد الشراء اليومي (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(item="اسم الأيتم / Item name", limit="الحد الأقصى للشراء يومياً (1-20) / Daily purchase limit (1-20)")
 @app_commands.choices(item=[
     app_commands.Choice(name="Flashbang", value="flashbang"),
@@ -6738,7 +6815,6 @@ async def admin_set_daily_offer(interaction: discord.Interaction,
     app_commands.Choice(name="Espresso Basic", value="espresso_basic"),
     app_commands.Choice(name="Espresso Pro", value="espresso_pro"),
 ])
-@commands.has_permissions(administrator=True)
 async def admin_set_daily_limit(interaction: discord.Interaction,
                                item: app_commands.Choice[str],
                                limit: app_commands.Range[int, 1, 20]):
@@ -6754,10 +6830,10 @@ async def admin_set_daily_limit(interaction: discord.Interaction,
     await async_log_action(interaction.user.id, "ADMIN_SET_DAILY_LIMIT", f"حد {item.value}: {limit}")
 
 
-@BOT.tree.command(name="admin-toggle-joker-avatar", description="تفعيل/تعطيل تغيير صورة البروفايل للجوكر (Admin only) / Toggle Joker avatar change (Admin only)")
+@BOT.tree.command(name="admin-toggle-joker-avatar", description="تفعيل/تعطيل تغيير صورة البروفايل للجوكر (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(enabled="True لتفعيل، False لتعطيل / True to enable, False to disable")
-@commands.has_permissions(administrator=True)
 async def admin_toggle_joker_avatar(interaction: discord.Interaction, enabled: bool):
     if not await is_admin_interaction(interaction):
         return
@@ -6771,10 +6847,10 @@ async def admin_toggle_joker_avatar(interaction: discord.Interaction, enabled: b
     await async_log_action(interaction.user.id, "ADMIN_TOGGLE_JOKER_AVATAR", f"تفعيل: {enabled}")
 
 
-@BOT.tree.command(name="admin-set-joker-names", description="تعيين قائمة الأسماء الجاهزة للجوكر (Admin only) / Set Joker preset names (Admin only)")
+@BOT.tree.command(name="admin-set-joker-names", description="تعيين قائمة الأسماء الجاهزة للجوكر (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(names="قائمة الأسماء بصيغة JSON / List of names in JSON format")
-@commands.has_permissions(administrator=True)
 async def admin_set_joker_names(interaction: discord.Interaction, names: str):
     if not await is_admin_interaction(interaction):
         return
@@ -6802,9 +6878,9 @@ async def admin_set_joker_names(interaction: discord.Interaction, names: str):
         )
 
 
-@BOT.tree.command(name="use-items-image", description="عرض صورة قسم استخدام الأيتمات (Admin only) / Show use-items image (Admin only)")
+@BOT.tree.command(name="use-items-image", description="عرض صورة قسم استخدام الأيتمات (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def use_items_image(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
@@ -6877,13 +6953,17 @@ async def user_profile(ctx, member: discord.Member = None):
         )
         return
     async with _db_pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", member.id)
+        row = await conn.fetchrow(
+            "SELECT balance, total_spent FROM users WHERE user_id = $1", member.id
+        )
         balance = row['balance'] if row else 1000
+        total_spent = row['total_spent'] if row else 0
         rows = await conn.fetch(
             "SELECT action_type, details, timestamp FROM logs_history "
             "WHERE user_id = $1 ORDER BY id DESC LIMIT 5",
             member.id,
         )
+    rank = await async_get_user_rank(member.id)
     embed = discord.Embed(
         title=f"👤 ملف {member.name} / {member.name}'s Profile",
         color=discord.Color.orange(),
@@ -6893,16 +6973,16 @@ async def user_profile(ctx, member: discord.Member = None):
             name=f"طلب بواسطة {ctx.author.display_name} / Requested by {ctx.author.display_name}",
             icon_url=str(ctx.author.display_avatar.url),
         )
-    except Exception:
-        pass
-    try:
         embed.set_thumbnail(url=member.display_avatar.url)
     except Exception:
         pass
-    embed.add_field(name="💰 الرصيد / Balance", value=f"{balance} {COIN_EMOJI}", inline=True)
+    embed.add_field(name="🆔 User ID", value=f"`{member.id}`", inline=True)
+    embed.add_field(name="🏆 Rank", value=f"#{rank}", inline=True)
+    embed.add_field(name="💰 الرصيد / Balance", value=f"**{balance}** {COIN_EMOJI}", inline=True)
+    embed.add_field(name="💸 الإنفاق / Total Spent", value=f"**{total_spent}** {COIN_EMOJI}", inline=True)
     history_text = ""
-    for row in rows:
-        history_text += f"• `[{row['timestamp']}]` ({row['action_type']}): {row['details']}\n"
+    for r in rows:
+        history_text += f"• `[{r['timestamp']}]` ({r['action_type']}): {r['details'][:80]}\n"
     embed.add_field(
         name="📜 آخر العمليات / Recent Activity",
         value=history_text if history_text else "لا يوجد سجل.\nNo records.",
@@ -6921,13 +7001,17 @@ async def _show_profile_helper(interaction: discord.Interaction, member: discord
         )
         return
     async with _db_pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", member.id)
+        row = await conn.fetchrow(
+            "SELECT balance, total_spent FROM users WHERE user_id = $1", member.id
+        )
         balance = row['balance'] if row else 1000
+        total_spent = row['total_spent'] if row else 0
         rows = await conn.fetch(
             "SELECT action_type, details, timestamp FROM logs_history "
             "WHERE user_id = $1 ORDER BY id DESC LIMIT 5",
             member.id,
         )
+    rank = await async_get_user_rank(member.id)
     embed = discord.Embed(
         title=f"👤 ملف {member.name} / {member.name}'s Profile",
         color=discord.Color.orange(),
@@ -6937,12 +7021,16 @@ async def _show_profile_helper(interaction: discord.Interaction, member: discord
             name=f"طلب بواسطة {interaction.user.display_name} / Requested by {interaction.user.display_name}",
             icon_url=str(interaction.user.display_avatar.url),
         )
+        embed.set_thumbnail(url=member.display_avatar.url)
     except Exception:
         pass
-    embed.add_field(name="💰 الرصيد / Balance", value=f"{balance} {COIN_EMOJI}", inline=True)
+    embed.add_field(name="🆔 User ID", value=f"`{member.id}`", inline=True)
+    embed.add_field(name="🏆 Rank", value=f"#{rank}", inline=True)
+    embed.add_field(name="💰 الرصيد / Balance", value=f"**{balance}** {COIN_EMOJI}", inline=True)
+    embed.add_field(name="💸 الإنفاق / Total Spent", value=f"**{total_spent}** {COIN_EMOJI}", inline=True)
     history_text = ""
-    for row in rows:
-        history_text += f"• `[{row['timestamp']}]` ({row['action_type']}): {row['details']}\n"
+    for r in rows:
+        history_text += f"• `[{r['timestamp']}]` ({r['action_type']}): {r['details'][:80]}\n"
     embed.add_field(
         name="📜 آخر العمليات / Recent Activity",
         value=history_text if history_text else "لا يوجد سجل.\nNo records.",
@@ -6953,6 +7041,7 @@ async def _show_profile_helper(interaction: discord.Interaction, member: discord
 
 @BOT.tree.command(name="user-profile", description="عرض الملف الاقتصادي / View economic profile")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_user_profile(interaction: discord.Interaction, member: discord.Member = None):
     await _show_profile_helper(interaction, member)
 
@@ -6965,8 +7054,6 @@ async def give_item(ctx, member: discord.Member, item_name: str, quantity: int):
     except ValueError:
         await ctx.send(
             f"❌ العنصر `{item_name}` غير معروف. استخدم: flashbang, shield, espresso, espresso_pro, "
-            "ticket, ghost, lucky_arrow, time_freeze, advanced_shield.\n"
-            f"❌ Item `{item_name}` unknown. Use: flashbang, shield, espresso, espresso_pro, "
             "ticket, ghost, lucky_arrow, time_freeze, advanced_shield."
         )
         return
@@ -7023,8 +7110,9 @@ async def take_item(ctx, member: discord.Member, item_name: str, quantity: int):
     )
 
 
-@BOT.tree.command(name="blz-add-all", description="إضافة عملات لجميع أعضاء السيرفر (Admin only) / Add coins to all server members (Admin only)")
+@BOT.tree.command(name="blz-add-all", description="إضافة عملات لجميع أعضاء السيرفر (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(amount="الكمية المراد إضافتها / Amount to add")
 async def blz_add_all(interaction: discord.Interaction, amount: int):
     if not await is_admin_interaction(interaction):
@@ -7065,8 +7153,9 @@ async def blz_add_all(interaction: discord.Interaction, amount: int):
     )
 
 
-@BOT.tree.command(name="blz-take-all", description="سحب عملات من جميع أعضاء السيرفر (Admin only) / Take coins from all server members (Admin only)")
+@BOT.tree.command(name="blz-take-all", description="سحب عملات من جميع أعضاء السيرفر (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(amount="الكمية المراد سحبها / Amount to take")
 async def blz_take_all(interaction: discord.Interaction, amount: int):
     if not await is_admin_interaction(interaction):
@@ -7107,8 +7196,9 @@ async def blz_take_all(interaction: discord.Interaction, amount: int):
     )
 
 
-@BOT.tree.command(name="item-give-all", description="إعطاء أيتم لجميع أعضاء السيرفر (Admin only) / Give an item to all server members (Admin only)")
+@BOT.tree.command(name="item-give-all", description="إعطاء أيتم لجميع أعضاء السيرفر (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(item="اسم الأيتم / Item name", quantity="الكمية / Quantity")
 @app_commands.choices(item=[
     app_commands.Choice(name="Flashbang", value="flashbang"),
@@ -7175,8 +7265,9 @@ async def item_give_all(interaction: discord.Interaction,
     )
 
 
-@BOT.tree.command(name="item-take-all", description="سحب أيتم من جميع أعضاء السيرفر (Admin only) / Take an item from all server members (Admin only)")
+@BOT.tree.command(name="item-take-all", description="سحب أيتم من جميع أعضاء السيرفر (Admin only)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(item="اسم الأيتم / Item name", quantity="الكمية / Quantity")
 @app_commands.choices(item=[
     app_commands.Choice(name="Flashbang", value="flashbang"),
@@ -7267,10 +7358,6 @@ async def clear_effects(ctx, member: discord.Member):
 # !remove-data — Danger-zone: wipe all user & bot data
 # ==========================================
 
-# Tables whose DATA is wiped (schema is preserved). Steam-keys (bot prize
-# inventory) is cleared too because it is "data about the bot". Config,
-# blacklisted_channels, and hub bookkeeping are intentionally preserved as
-# bot settings, not user data.
 _REMOVE_DATA_TABLES = [
     "cooldowns",
     "daily_tasks",
@@ -7291,7 +7378,7 @@ class RemoveDataConfirmView(discord.ui.View):
         self.user_id = user_id
 
     @discord.ui.button(
-        label="✅ تأكيد الحذف النهائي / Confirm Final Deletion",
+        label="✅ تأكيد الحذف / Confirm",
         style=discord.ButtonStyle.danger,
     )
     async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -7461,9 +7548,9 @@ async def unban_economy(ctx, member: discord.Member):
     await ctx.send(f"✅ تم رفع الحظر عن {member.mention}.\n✅ Unbanned {member.mention}.")
 
 
-@BOT.tree.command(name="admin-ban-shop", description="منع عضو من المتجر (Admin only) / Ban member from shop (Admin only)")
+@BOT.tree.command(name="admin-ban-shop", description="منع عضو من المتجر (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_ban_shop(interaction: discord.Interaction, member: discord.Member,
                         duration_hours: int, reason: str):
     if not await is_admin_interaction(interaction):
@@ -7503,9 +7590,9 @@ async def slash_ban_shop(interaction: discord.Interaction, member: discord.Membe
         pass
 
 
-@BOT.tree.command(name="admin-unban-shop", description="إلغاء منع عضو من المتجر (Admin only) / Unban member from shop (Admin only)")
+@BOT.tree.command(name="admin-unban-shop", description="إلغاء منع عضو من المتجر (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_unban_shop(interaction: discord.Interaction, member: discord.Member):
     if not await is_admin_interaction(interaction):
         return
@@ -7519,6 +7606,19 @@ async def slash_unban_shop(interaction: discord.Interaction, member: discord.Mem
         f"✅ Unbanned {member.mention} from shop!",
         ephemeral=True,
     )
+    # Distinct DM for MANUAL unban (different from auto-expiry message).
+    try:
+        embed = discord.Embed(
+            title="✅ فك حظر يدوي / Manually Unbanned",
+            description=(
+                "تم فك حظرك من المتجر يدويًا بواسطة الإدارة. يمكنك استخدام المتجر الآن.\n\n"
+                "Your shop ban has been manually removed by an administrator. You can use the shop now."
+            ),
+            color=discord.Color.green(),
+        )
+        await member.send(embed=embed)
+    except Exception:
+        pass
 
 
 @BOT.command(name="blacklist-channel")
@@ -7576,9 +7676,9 @@ async def set_price(ctx, item_name: str, new_price: int):
 # Admin slash commands (cont.)
 # ==========================================
 
-@BOT.tree.command(name="admin-set-price", description="تعديل أسعار الأيتمات / Edit item prices (Admin only)")
+@BOT.tree.command(name="admin-set-price", description="تعديل أسعار الأيتمات (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_set_price(interaction: discord.Interaction, item_name: str, new_price: int):
     if not await is_admin_interaction(interaction):
         return
@@ -7590,9 +7690,9 @@ async def slash_set_price(interaction: discord.Interaction, item_name: str, new_
     )
 
 
-@BOT.tree.command(name="admin-give-item", description="منح أيتمات لعضو (Admin only) / Give items to a member (Admin only)")
+@BOT.tree.command(name="admin-give-item", description="منح أيتمات لعضو (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(member="العضو المستلم / Recipient", item="اسم الأيتم / Item name", quantity="الكمية / Quantity")
 @app_commands.choices(item=[
     app_commands.Choice(name="Flashbang", value="flashbang"),
@@ -7638,9 +7738,9 @@ async def slash_give_item(interaction: discord.Interaction, member: discord.Memb
     )
 
 
-@BOT.tree.command(name="admin-add-steam-key", description="إضافة مفتاح ستيم / Add Steam key (Admin only)")
+@BOT.tree.command(name="admin-add-steam-key", description="إضافة مفتاح ستيم (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_add_key(interaction: discord.Interaction, game_name: str, steam_key: str):
     if not await is_admin_interaction(interaction):
         return
@@ -7659,9 +7759,9 @@ async def slash_add_key(interaction: discord.Interaction, game_name: str, steam_
             )
 
 
-@BOT.tree.command(name="admin-control-panel-image", description="تغيير صورة لوحة التحكم / Change control panel image (Admin only)")
+@BOT.tree.command(name="admin-control-panel-image", description="تغيير صورة لوحة التحكم (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_cp_image_change(interaction: discord.Interaction, image_url: str):
     if not await is_admin_interaction(interaction):
         return
@@ -7671,42 +7771,21 @@ async def slash_cp_image_change(interaction: discord.Interaction, image_url: str
     )
 
 
-@BOT.tree.command(name="admin-wipe-user", description="مسح جميع بيانات عضو (Admin only) / Wipe user data (Admin only)")
+@BOT.tree.command(name="admin-wipe-user", description="مسح جميع بيانات عضو (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 @app_commands.describe(user_id="معرف المستخدم (رقمي) / User ID (numeric)")
 async def slash_wipe_user(interaction: discord.Interaction, user_id: int):
     if not await is_admin_interaction(interaction):
         return
-    async with _db_pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT user_id FROM users WHERE user_id = $1", user_id)
-        if not row:
-            await interaction.response.send_message(
-                f"❌ المستخدم ذو المعرف `{user_id}` غير موجود في قاعدة البيانات.\n"
-                f"❌ User with ID `{user_id}` not found in database.",
-                ephemeral=True,
-            )
-            return
-    async with db_lock:
-        async with _db_pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    """UPDATE users SET balance = 0, flashbang_count = 0, shield_count = 0,
-                                      espresso_count = 0, ticket_count = 0, ghost_count = 0, kamikaze_uses = 0,
-                                      joker_trolls = 0, lucky_arrow_count = 0, time_freeze_count = 0,
-                                      advanced_shield_count = 0, espresso_pro_count = 0
-                                      WHERE user_id = $1""",
-                    user_id,
-                )
-    try:
-        user = await BOT.fetch_user(user_id)
-        if user:
-            await user.send(
-                "🔒 تم مسح جميع بياناتك الاقتصادية بواسطة المدير.\n"
-                "🔒 Your economic data has been wiped by an admin."
-            )
-    except Exception:
-        pass
+    wiped = await _wipe_user_data(user_id)
+    if not wiped:
+        await interaction.response.send_message(
+            f"❌ المستخدم ذو المعرف `{user_id}` غير موجود في قاعدة البيانات.\n"
+            f"❌ User with ID `{user_id}` not found in database.",
+            ephemeral=True,
+        )
+        return
     await interaction.response.send_message(
         f"✅ تم مسح بيانات المستخدم ذو المعرف `{user_id}`!\n"
         f"✅ Wiped data for user ID `{user_id}`!",
@@ -7715,9 +7794,9 @@ async def slash_wipe_user(interaction: discord.Interaction, user_id: int):
     await async_log_action(interaction.user.id, "ADMIN_WIPE_USER", f"مسح بيانات المستخدم {user_id}")
 
 
-@BOT.tree.command(name="admin-transfer-coins", description="تحويل عملات بين عضوين / Transfer coins between members (Admin only)")
+@BOT.tree.command(name="admin-transfer-coins", description="تحويل عملات بين عضوين (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_transfer_coins(interaction: discord.Interaction, from_member: discord.Member,
                               to_member: discord.Member, amount: int):
     if not await is_admin_interaction(interaction):
@@ -7755,11 +7834,35 @@ async def slash_transfer_coins(interaction: discord.Interaction, from_member: di
         interaction.user.id, "ADMIN_TRANSFER",
         f"حول {amount} BLZ من {from_member.name} إلى {to_member.name}",
     )
+    # Best-effort DMs to both parties. Failure of either DM does NOT roll back
+    # the transfer (which is already committed in the DB above).
+    try:
+        sender_embed = discord.Embed(
+            title="💸 خصم بواسطة الإدارة / Admin Deduction",
+            color=discord.Color.red(),
+        )
+        sender_embed.add_field(name="💰 المبلغ / Amount", value=f"**{amount}** {COIN_EMOJI}", inline=True)
+        sender_embed.add_field(name="👤 المستلم / Recipient", value=to_member.mention, inline=True)
+        sender_embed.add_field(name="🛡️ بواسطة / By", value=interaction.user.mention, inline=False)
+        await from_member.send(embed=sender_embed)
+    except Exception as e:
+        print(f"[AdminTransfer] Sender DM failed: {e}")
+    try:
+        receiver_embed = discord.Embed(
+            title="💸 إضافة بواسطة الإدارة / Admin Credit",
+            color=discord.Color.green(),
+        )
+        receiver_embed.add_field(name="💰 المبلغ / Amount", value=f"**{amount}** {COIN_EMOJI}", inline=True)
+        receiver_embed.add_field(name="👤 المُرسل / From", value=from_member.mention, inline=True)
+        receiver_embed.add_field(name="🛡️ بواسطة / By", value=interaction.user.mention, inline=False)
+        await to_member.send(embed=receiver_embed)
+    except Exception as e:
+        print(f"[AdminTransfer] Receiver DM failed: {e}")
 
 
-@BOT.tree.command(name="admin-set-log-channel", description="تعيين قناة السجلات / Set log channel (Admin only)")
+@BOT.tree.command(name="admin-set-log-channel", description="تعيين قناة السجلات (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_set_log_channel(interaction: discord.Interaction, channel: discord.TextChannel):
     if not await is_admin_interaction(interaction):
         return
@@ -7771,9 +7874,9 @@ async def slash_set_log_channel(interaction: discord.Interaction, channel: disco
     )
 
 
-@BOT.tree.command(name="auto-role-enable", description="تفعيل نظام الرتب التلقائية (Admin only) / Enable auto-role system (Admin only)")
+@BOT.tree.command(name="auto-role-enable", description="تفعيل نظام الرتب التلقائية (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_auto_role_enable(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
@@ -7783,9 +7886,9 @@ async def slash_auto_role_enable(interaction: discord.Interaction):
     )
 
 
-@BOT.tree.command(name="auto-role-disable", description="تعطيل نظام الرتب التلقائية (Admin only) / Disable auto-role system (Admin only)")
+@BOT.tree.command(name="auto-role-disable", description="تعطيل نظام الرتب التلقائية (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_auto_role_disable(interaction: discord.Interaction):
     if not await is_admin_interaction(interaction):
         return
@@ -7795,9 +7898,9 @@ async def slash_auto_role_disable(interaction: discord.Interaction):
     )
 
 
-@BOT.tree.command(name="auto-role-thresholds", description="تعيين حدود الإنفاق للرتب التلقائية (Admin only) / Set auto-role thresholds (Admin only)")
+@BOT.tree.command(name="auto-role-thresholds", description="تعيين حدود الإنفاق للرتب التلقائية (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_auto_role_thresholds(interaction: discord.Interaction, trusted: int = 5000,
                                     pro: int = 15000, master: int = 50000):
     if not await is_admin_interaction(interaction):
@@ -7811,9 +7914,9 @@ async def slash_auto_role_thresholds(interaction: discord.Interaction, trusted: 
     )
 
 
-@BOT.tree.command(name="auto-role-check", description="التحقق يدوياً من رتبة عضو (Admin only) / Manually check member role (Admin only)")
+@BOT.tree.command(name="auto-role-check", description="التحقق يدوياً من رتبة عضو (Admin only)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
 async def slash_auto_role_check(interaction: discord.Interaction, member: discord.Member):
     if not await is_admin_interaction(interaction):
         return
@@ -7887,8 +7990,6 @@ async def recreate_hub(channel):
             print(f"[Hub Recovery] Failed to store new hub message id: {exc}")
 
 
-# Module-level guard to ensure the definitive command sync runs only once per
-# process (Discord imposes a rate limit on global command PUTs).
 _initial_ready_sync_done = False
 
 
@@ -7899,7 +8000,6 @@ async def on_ready():
     print(f"[Database] Using PostgreSQL with pool")
 
     for guild in BOT.guilds:
-        # Security: strip move/disconnect from Kamikaze role
         role = guild.get_role(ROLE_KAMIKAZE_ID)
         if role:
             perms = role.permissions
@@ -7922,7 +8022,6 @@ async def on_ready():
         except Exception as e:
             print(f"[Startup] Invite cache update failed for guild {guild.id}: {e}")
 
-        # Hub recovery
         channel_id = await get_hub_channel_id()
         message_id = await get_hub_message_id()
         if channel_id and message_id:
@@ -7952,7 +8051,6 @@ async def on_ready():
 
     asyncio.create_task(init_daily_offer())
 
-    # Clear stale guild-scoped commands, then perform the definitive global sync
     guild_results = await clear_stale_guild_commands()
     for line in guild_results:
         print(f"  {line}")
@@ -7975,9 +8073,8 @@ async def on_ready():
                     await asyncio.sleep(retry_delay * attempt)
 
     print(
-        "------ System Engines Active v9.4 (PostgreSQL, Async, Optimized, Bilingual UI, "
-        "Persistent Hub, Discount Engine, Fixed Voice Tracking, Uncle Samson redesign, "
-        "Startup Command Sync) ------"
+        "------ System Engines Active v9.5 (PostgreSQL, Async, Bilingual UI, "
+        "Persistent Hub, Discount Engine, Guild-Only Admin Slash Commands) ------"
     )
 
 
