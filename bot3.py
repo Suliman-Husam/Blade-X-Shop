@@ -1,18 +1,13 @@
 # ==========================================
-# bot3.py – Production Fixes (Round 4)
+# bot3.py – Production Fixes (Round 5)
 # ------------------------------------------------------------
-# Round 3 preserved + Round 4 additions:
-#   ⑱ /no-blz generalized: text + voice channels (channel-scoped BLZ block).
-#   ⑲ /add-blz (slash, Admin only).
-#   ⑳ Cancel Purchase fully deletes the confirmation message.
-#   ㉑ Discount purchase embed: currency emoji OUTSIDE strikethrough.
-#   ㉒ /offers-manage (Admin only) — view/manage current discount offers.
-#   ㉓ /admin-set-daily-limit: added Smuggler / Kamikaze / Joker options.
-#   ㉔ Joker saves original nickname; /joker-name-remove restores it;
-#       auto-reset on expiry restores the ORIGINAL name (not username).
-#   ㉕ Feedback button in !setup-hub (after Daily Tasks, before INFO)
-#       with custom emoji id 1548468297878605874; submits to channel
-#       1548467288745967707 as an embed.
+# Round 4 preserved + Round 5 additions:
+#   ㉖ Purchase Confirmation embed auto-deletes after 10 seconds.
+#       Cancel still deletes immediately. Confirm still deletes on click.
+#   ㉗ Feedback embed: cleaner layout, sender avatar as thumbnail
+#       (top-right), organized fields, timestamp.
+#   ㉘ /trade BLZ offer now validates `offer_quantity` as the BLZ
+#       amount (must be > 0). Item offers unchanged.
 # ==========================================
 
 import discord
@@ -77,6 +72,8 @@ DISCOUNT_PARTIAL = discord.PartialEmoji(name="6188700", id=1546955932339015700)
 FEEDBACK_CHANNEL_ID = 1548467288745967707
 FEEDBACK_EMOJI_ID = 1548468297878605874
 FEEDBACK_EMOJI_NAME = "feedback"
+
+PURCHASE_CONFIRM_TTL_SECONDS = 10.0
 
 
 async def init_db_pool():
@@ -197,13 +194,11 @@ async def init_db():
                 channel_id BIGINT PRIMARY KEY
             )
         """)
-        # Round 3/4: channels excluded from BLZ rewards (text + voice).
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS no_blz_channels (
                 channel_id BIGINT PRIMARY KEY
             )
         """)
-        # Backward compat with Round 3 table name (if it existed).
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS no_blz_voice_channels (
                 channel_id BIGINT PRIMARY KEY
@@ -353,7 +348,6 @@ async def init_db():
                 key, v_str, v_int,
             )
 
-        # Also seed info_text_ar / info_text_en only when absent.
         for key, v_str in [
             ('info_text_ar',
              "## 📋 دليل Blade X الاقتصادي – الشامل\n\n"
@@ -1425,7 +1419,6 @@ async def is_no_blz_channel(channel_id):
             )
             if row:
                 return True
-            # Backward compat check on legacy table.
             row = await conn.fetchrow(
                 "SELECT channel_id FROM no_blz_voice_channels WHERE channel_id = $1",
                 channel_id,
@@ -3969,6 +3962,12 @@ class ShopQuantityModal(discord.ui.Modal):
         )
         view = ConfirmPurchaseView(interaction.user.id, self.item_key, quantity, total_price)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        # Round 5: auto-delete confirmation after 10s.
+        try:
+            confirm_msg = await interaction.original_response()
+            asyncio.create_task(schedule_delete(confirm_msg, PURCHASE_CONFIRM_TTL_SECONDS))
+        except Exception as e:
+            print(f"[PurchaseConfirm] Failed to schedule auto-delete: {e}")
 
 
 class ShopDropdown(discord.ui.Select):
@@ -4057,7 +4056,6 @@ class ShopDropdown(discord.ui.Select):
             await interaction.response.defer(ephemeral=True)
             view = ConfirmPurchaseView(interaction.user.id, item, 1, discounted_price)
             if discount_percent > 0:
-                # Round 4: currency emoji OUTSIDE the strikethrough portion.
                 price_display = (
                     f"{strike_text(str(base_price))} {COIN_EMOJI} → "
                     f"{discounted_price} {COIN_EMOJI} "
@@ -4070,7 +4068,12 @@ class ShopDropdown(discord.ui.Select):
                 description=f"**الرتبة / Role:** {item}\n**السعر / Price:** {price_display}",
                 color=discord.Color.blue(),
             )
-            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            confirm_msg = await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            # Round 5: auto-delete confirmation after 10s.
+            try:
+                asyncio.create_task(schedule_delete(confirm_msg, PURCHASE_CONFIRM_TTL_SECONDS))
+            except Exception as e:
+                print(f"[PurchaseConfirm] Failed to schedule auto-delete: {e}")
         else:
             await interaction.response.send_modal(ShopQuantityModal(item, discounted_price))
 
@@ -4104,10 +4107,14 @@ class ConfirmPurchaseView(discord.ui.View):
             return
         self.confirmed = True
         self.stop()
+        # Round 5: delete confirmation message immediately using the
+        # component's own message reference (works for both ephemeral
+        # send_message and followup.send cases).
         try:
-            await safe_delete_message(await interaction.original_response())
-        except Exception:
-            pass
+            if interaction.message:
+                await safe_delete_message(interaction.message)
+        except Exception as e:
+            print(f"[PurchaseConfirm] Failed to delete confirmation on confirm: {e}")
         await process_shop_purchase_execute(interaction, self.item, self.quantity, self.total_price)
 
     @discord.ui.button(label="❌ إلغاء / Cancel", style=discord.ButtonStyle.danger)
@@ -4117,8 +4124,7 @@ class ConfirmPurchaseView(discord.ui.View):
                 "❌ هذا ليس لك!\n❌ This is not for you!", ephemeral=True
             )
             return
-        # Round 4: delete the entire purchase confirmation message instead of
-        # just appending a text acknowledgement.
+        # Round 4/5: delete the entire purchase confirmation message immediately.
         self.stop()
         try:
             await interaction.response.defer()
@@ -4126,8 +4132,8 @@ class ConfirmPurchaseView(discord.ui.View):
             pass
         try:
             if interaction.message:
-                await interaction.message.delete()
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+                await safe_delete_message(interaction.message)
+        except Exception as e:
             print(f"[CancelPurchase] Failed to delete confirmation message: {e}")
 
 
@@ -4555,18 +4561,30 @@ class FeedbackModal(discord.ui.Modal):
             )
             return
 
+        # Round 5: cleaner embed with organized fields + sender avatar on the right.
+        avatar_url = interaction.user.display_avatar.url
+        message_body = text[:1024] if len(text) <= 1024 else text[:1021] + "..."
+
         embed = discord.Embed(
             title="📝 ملاحظة / اقتراح / شكوى — Feedback",
             color=discord.Color.from_rgb(139, 69, 19),
             timestamp=datetime.now(timezone.utc),
         )
         embed.set_author(
-            name=f"{interaction.user} ({interaction.user.id})",
-            icon_url=str(interaction.user.display_avatar.url),
+            name=str(interaction.user),
+            icon_url=str(avatar_url),
         )
-        embed.add_field(name="👤 User", value=interaction.user.mention, inline=True)
-        embed.add_field(name="🆔 User ID", value=f"`{interaction.user.id}`", inline=True)
-        embed.add_field(name="📨 Message", value=text[:1024] if len(text) <= 1024 else text[:1021] + "...", inline=False)
+        embed.set_thumbnail(url=str(avatar_url))
+        embed.add_field(
+            name="👤 العضو / User",
+            value=f"{interaction.user.mention}\n`{interaction.user.id}`",
+            inline=False,
+        )
+        embed.add_field(
+            name="💬 الرسالة / Message",
+            value=message_body if message_body else "—",
+            inline=False,
+        )
         embed.set_footer(text="Blade X — Feedback System")
 
         try:
@@ -5747,7 +5765,6 @@ async def on_message(message):
     if await is_time_frozen_async(message.author.id):
         await BOT.process_commands(message)
         return
-    # Round 4: channel-scoped No-BLZ zone (text channel).
     if await is_no_blz_channel(message.channel.id):
         await BOT.process_commands(message)
         return
@@ -5827,7 +5844,6 @@ async def on_reaction_add(reaction, user):
         return
     if await is_time_frozen_async(user.id):
         return
-    # Round 4: channel-scoped No-BLZ zone.
     if await is_no_blz_channel(reaction.message.channel.id):
         return
     if await check_cooldown(user.id, "reaction", 3):
@@ -6018,7 +6034,6 @@ async def check_expired_effects():
                     user_id, effect_type,
                 )
 
-        # Joker target expiry: restore ORIGINAL nickname (Round 4).
         async with _db_pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT user_id, guild_id, original_name FROM joker_targets WHERE expire_time <= $1",
@@ -6073,7 +6088,6 @@ async def voice_rewards_engine():
             if await async_is_shop_banned(user_id):
                 continue
             voice_channel = member.voice.channel
-            # Round 4: channel-scoped No-BLZ zone (voice).
             if await is_no_blz_channel(voice_channel.id):
                 continue
             active_members = [
@@ -6440,9 +6454,7 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
             return
 
         troll_nick = new_funny_name[:32]
-        # Round 4: capture the ORIGINAL nickname before we change it so that
-        # /joker-name-remove and the auto-expiry task can restore it exactly.
-        original_nick = member.nick  # None means username default
+        original_nick = member.nick
         expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=4)
         try:
             await member.edit(nick=troll_nick, reason="Trolled by The Joker!")
@@ -6643,7 +6655,7 @@ async def slash_commands_channel(interaction: discord.Interaction, channel: disc
     requested_item="الأيتم المطلوب / Requested item",
     quantity="الكمية المطلوبة / Requested quantity",
     offer="ما تعرضه / What you offer",
-    offer_quantity="كمية العرض (افتراضي 1) / Offer quantity (default 1)",
+    offer_quantity="الكمية أو مبلغ BLZ (مطلوب > 0 عند عرض BLZ) / Quantity or BLZ amount (must be > 0 for BLZ)",
 )
 @app_commands.choices(
     requested_item=[
@@ -6681,10 +6693,33 @@ async def slash_trade(
     if not await ensure_user_registered(interaction):
         return
     await interaction.response.defer(ephemeral=True)
+
+    # Round 5: strict validation for BLZ amount.
     if offer.value == "BLZ":
+        if offer_quantity is None or offer_quantity <= 0:
+            await interaction.followup.send(
+                "❌ يجب تحديد مبلغ BLZ أكبر من 0 عند عرض BLZ (استخدم خيار الكمية/Amount).\n"
+                "❌ You must specify a BLZ amount greater than 0 when offering BLZ (use the quantity/Amount option).",
+                ephemeral=True,
+            )
+            return
         offer_str = f"{offer_quantity} BLZ"
     else:
+        if offer_quantity is None or offer_quantity < 1:
+            await interaction.followup.send(
+                "❌ الكمية يجب أن تكون 1 على الأقل.\n❌ Quantity must be at least 1.",
+                ephemeral=True,
+            )
+            return
         offer_str = f"{offer_quantity} {offer.value}"
+
+    if quantity is None or quantity < 1:
+        await interaction.followup.send(
+            "❌ الكمية المطلوبة يجب أن تكون 1 على الأقل.\n❌ Requested quantity must be at least 1.",
+            ephemeral=True,
+        )
+        return
+
     await initiate_trade(interaction, target, requested_item.value, quantity, offer_str)
 
 
@@ -7098,7 +7133,6 @@ async def admin_set_daily_offer(interaction: discord.Interaction,
     app_commands.Choice(name="Advanced Shield", value="advanced_shield"),
     app_commands.Choice(name="Espresso Basic", value="espresso_basic"),
     app_commands.Choice(name="Espresso Pro", value="espresso_pro"),
-    # Round 4: role items added.
     app_commands.Choice(name="Smuggler", value="smuggle_role"),
     app_commands.Choice(name="Kamikaze", value="kamikaze_role"),
     app_commands.Choice(name="Joker", value="joker_role"),
@@ -7628,7 +7662,6 @@ async def item_take_all(interaction: discord.Interaction,
 async def clear_effects(ctx, member: discord.Member):
     async with _db_pool.acquire() as conn:
         await conn.execute("DELETE FROM active_effects WHERE user_id = $1", member.id)
-        # Joker cleanup: restore original name before removing the row.
         row = await conn.fetchrow(
             "SELECT original_name FROM joker_targets WHERE user_id = $1", member.id
         )
@@ -7922,8 +7955,8 @@ async def slash_unban_shop(interaction: discord.Interaction, member: discord.Mem
 
 
 # ==========================================
-# Round 4: /no-blz (text+voice), /no-blz-remove,
-# /add-blz, /offers-manage, /joker-name-remove
+# Round 4/5: /no-blz, /no-blz-remove, /add-blz,
+# /offers-manage, /joker-name-remove
 # ==========================================
 
 @BOT.tree.command(name="no-blz", description="منع كسب العملات من قناة (نصية أو صوتية) (Admin only)")
@@ -7975,7 +8008,6 @@ async def slash_no_blz_remove(interaction: discord.Interaction, channel: discord
         result = await conn.execute(
             "DELETE FROM no_blz_channels WHERE channel_id = $1", channel.id
         )
-        # Clean legacy table too.
         await conn.execute(
             "DELETE FROM no_blz_voice_channels WHERE channel_id = $1", channel.id
         )
@@ -8055,7 +8087,6 @@ async def slash_offers_manage(interaction: discord.Interaction):
         for item_key, percent in discounts.items():
             base = await get_price(item_key)
             discounted = int(base * (1 - percent / 100))
-            # Round 4: currency emoji OUTSIDE strikethrough.
             embed.add_field(
                 name=f"• {item_key}",
                 value=(
@@ -8583,10 +8614,11 @@ async def on_ready():
                     await asyncio.sleep(retry_delay * attempt)
 
     print(
-        "------ System Engines Active v9.7 (PostgreSQL, Async, Bilingual UI, "
+        "------ System Engines Active v9.8 (PostgreSQL, Async, Bilingual UI, "
         "Persistent Hub, Discount Engine, Guild-Only Admin Slash Commands, "
         "No-BLZ Text+Voice Zones, Shop-Ban Scope, Time Freeze = Coins-Only, "
-        "Feedback Button, Joker Original-Name Restore) ------"
+        "Feedback Button + Avatar, Joker Original-Name Restore, "
+        "Purchase Confirmation Auto-Delete, Trade BLZ Amount Validation) ------"
     )
 
 
