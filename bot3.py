@@ -1,16 +1,18 @@
 # ==========================================
-# bot3.py – Production Fixes (Round 3)
+# bot3.py – Production Fixes (Round 4)
 # ------------------------------------------------------------
-# Round 2 fixes preserved + Round 3 additions:
-#   ⑫ Shop Dropdown: correct emoji positioning via SelectOption.emoji
-#      (custom-emoji markup is NOT parsed in labels).
-#   ⑬ Time Freeze: no longer deletes messages / mutes / restricts.
-#      It ONLY blocks coin earnings for 15 minutes (persistent).
-#   ⑭ Shop Ban now blocks: items use, shop/inventory/hub access,
-#      AND all bot coin earning sources.
-#   ⑮ /no-blz : exclude a voice channel from voice rewards.
-#   ⑯ /no-blz-remove : remove the exclusion.
-#   ⑰ no_blz_voice_channels table added (PostgreSQL persistence).
+# Round 3 preserved + Round 4 additions:
+#   ⑱ /no-blz generalized: text + voice channels (channel-scoped BLZ block).
+#   ⑲ /add-blz (slash, Admin only).
+#   ⑳ Cancel Purchase fully deletes the confirmation message.
+#   ㉑ Discount purchase embed: currency emoji OUTSIDE strikethrough.
+#   ㉒ /offers-manage (Admin only) — view/manage current discount offers.
+#   ㉓ /admin-set-daily-limit: added Smuggler / Kamikaze / Joker options.
+#   ㉔ Joker saves original nickname; /joker-name-remove restores it;
+#       auto-reset on expiry restores the ORIGINAL name (not username).
+#   ㉕ Feedback button in !setup-hub (after Daily Tasks, before INFO)
+#       with custom emoji id 1548468297878605874; submits to channel
+#       1548467288745967707 as an embed.
 # ==========================================
 
 import discord
@@ -71,6 +73,10 @@ DISCOUNT_EMOJI = "<:6188700:1546955932339015700>"
 
 COIN_PARTIAL = discord.PartialEmoji(name="coin23Photoroom", id=1540370327199031366)
 DISCOUNT_PARTIAL = discord.PartialEmoji(name="6188700", id=1546955932339015700)
+
+FEEDBACK_CHANNEL_ID = 1548467288745967707
+FEEDBACK_EMOJI_ID = 1548468297878605874
+FEEDBACK_EMOJI_NAME = "feedback"
 
 
 async def init_db_pool():
@@ -144,9 +150,17 @@ async def init_db():
                 user_id BIGINT PRIMARY KEY,
                 guild_id BIGINT,
                 trolled_name TEXT,
-                expire_time TIMESTAMP
+                expire_time TIMESTAMP,
+                original_name TEXT
             )
         """)
+        try:
+            await conn.execute(
+                "ALTER TABLE joker_targets ADD COLUMN IF NOT EXISTS original_name TEXT"
+            )
+        except Exception as e:
+            print(f"[DB Migration] Failed to add original_name: {e}")
+
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS steam_keys (
                 id SERIAL PRIMARY KEY,
@@ -183,7 +197,13 @@ async def init_db():
                 channel_id BIGINT PRIMARY KEY
             )
         """)
-        # ----- Round 3: voice channels excluded from voice rewards -----
+        # Round 3/4: channels excluded from BLZ rewards (text + voice).
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS no_blz_channels (
+                channel_id BIGINT PRIMARY KEY
+            )
+        """)
+        # Backward compat with Round 3 table name (if it existed).
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS no_blz_voice_channels (
                 channel_id BIGINT PRIMARY KEY
@@ -260,92 +280,6 @@ async def init_db():
             ('enable_admin_dashboard', None, 0),
             ('admin_dashboard_port', None, 8080),
             ('admin_dashboard_token', "", None),
-            ('info_text_ar',
-             "## 📋 دليل Blade X الاقتصادي – الشامل\n\n"
-             "### 💰 نظام العملات والمكافآت\n"
-             "• **1000 BLZ** هدية ترحيبية عند الدخول.\n"
-             "• تكسب العملات عبر: الرسائل، الميديا، التفاعلات، والتواجد الصوتي.\n\n"
-             "### 📊 أسعار المكافآت\n"
-             "• **رسالة** = 30 BLZ\n"
-             "• **صورة أو ميديا** = 50 BLZ\n"
-             "• **فيديو** = 80 BLZ\n"
-             "• **رياكشن** = 10 BLZ\n"
-             "• **ساعة في الصوت (مع آخر)** = 200 BLZ\n\n"
-             "### 🎁 الأدوات والرتب المتاحة\n"
-             "- 💥 **Flashbang** – يصمت عضوًا صوتيًا لمدة دقيقتين.\n"
-             "- 🛡️ **Shield** – يصد هجمات الفلاش.\n"
-             "- 🛡️ **Advanced Shield** – يصد 3 هجمات.\n"
-             "- ☕ **Espresso** – مضاعف أرباح X2 لمدة 15 دقيقة.\n"
-             "- ☕ **Espresso Pro** – مضاعف X3 لمدة 20 دقيقة.\n"
-             "- 🎰 **Lucky Ticket** – فرصة ربح 850 BLZ.\n"
-             "- 👻 **Ghost** – رسالة مجهولة المصدر.\n"
-             "- 🎯 **Lucky Arrow** – يسحب 100-500 BLZ من عضو آخر.\n"
-             "- ⏳ **Time Freeze** – يمنع عضوًا من كسب العملات لمدة 15 دقيقة.\n\n"
-             "### 👑 الرتب الخاصة (Shop Roles)\n"
-             "- 🕵️ **Smuggler** – خصم 30% لمدة 45 دقيقة (غير دائم).\n"
-             "- 💣 **Kamikaze** – تفجير الغرفة الصوتية (دائم، مع عدد استخدامات).\n"
-             "- 🦹 **Joker** – تغيير أسماء الأعضاء (دائم، محاولة واحدة).\n\n"
-             "### 🎭 العم شمشون (Uncle Samson)\n"
-             "- يظهر في صندوق الحظ بنسبة 15%.\n"
-             "- يطرح سؤالاً محرجًا من 50 سؤالاً.\n"
-             "- ثلاث حالات: غاضب (خصم 1000)، عادي (خصم 500)، سعيد (بدون خصم).\n\n"
-             "### 🎁 هدية عيد الميلاد (B-day Gift)\n"
-             "- زر خاص لإرسال هدايا للأصدقاء.\n"
-             "- الحد الأدنى 1500 BLZ (1000 للمستلم + 500 رسوم).\n\n"
-             "### ⚡ أوامر الاختصار (للأعضاء)\n"
-             "- `/arrow` – استخدم سهم الحظ على عضو آخر.\n"
-             "- `/blz-transfer` – حوِّل عملات لعضو آخر.\n"
-             "- `/espresso` – استخدم إسبريسو (عادي أو برو).\n"
-             "- `/explode` – فجّر الغرفة الصوتية (لرتبة Bomber).\n"
-             "- `/flash` – استخدم فلاش على عضو.\n"
-             "- `/freeze` – جمد عضوًا لمدة 15 دقيقة (يمنع كسب العملات).\n"
-             "- `/ghost` – أرسل رسالة مجهولة (شبح).\n"
-             "- `/trade` – طلب تداول مع عضو آخر.\n"
-             "- `/troll` – غيّر اسم عضو (لرتبة Joker).",
-             None),
-            ('info_text_en',
-             "## 📋 Blade X Economy Guide – Complete\n\n"
-             "### 💰 Currency & Rewards System\n"
-             "• **1000 BLZ** welcome bonus upon joining.\n"
-             "• Earn coins through messages, media, reactions, and voice activity.\n\n"
-             "### 📊 Reward Rates\n"
-             "• **Message** = 30 BLZ\n"
-             "• **Image/Media** = 50 BLZ\n"
-             "• **Video** = 80 BLZ\n"
-             "• **Reaction** = 10 BLZ\n"
-             "• **1 hour in voice (with others)** = 200 BLZ\n\n"
-             "### 🎁 Items & Special Roles\n"
-             "- 💥 **Flashbang** – voice‑mutes a member for 2 minutes.\n"
-             "- 🛡️ **Shield** – blocks one flashbang attack.\n"
-             "- 🛡️ **Advanced Shield** – blocks 3 attacks.\n"
-             "- ☕ **Espresso** – 2x earnings for 15 minutes.\n"
-             "- ☕ **Espresso Pro** – 3x earnings for 20 minutes.\n"
-             "- 🎰 **Lucky Ticket** – chance to win 850 BLZ.\n"
-             "- 👻 **Ghost** – send an anonymous message.\n"
-             "- 🎯 **Lucky Arrow** – steal 100‑500 BLZ from another member.\n"
-             "- ⏳ **Time Freeze** – prevent a member from earning for 15 minutes.\n\n"
-             "### 👑 Shop Roles\n"
-             "- 🕵️ **Smuggler** – 30% discount for 45 minutes (non‑permanent).\n"
-             "- 💣 **Kamikaze** – explode the voice channel (permanent, with uses).\n"
-             "- 🦹 **Joker** – change member nicknames (permanent, 1 attempt).\n\n"
-             "### 🎭 Uncle Samson\n"
-             "- Appears in Lucky Box with a 15% chance.\n"
-             "- Asks an embarrassing question from a list of 50.\n"
-             "- 3 moods: Angry (1000 penalty), Normal (500), Happy (no penalty).\n\n"
-             "### 🎁 B-day Gift\n"
-             "- Special button to send gifts to friends.\n"
-             "- Minimum 1500 BLZ (1000 to recipient + 500 tax).\n\n"
-             "### ⚡ Member Slash Commands\n"
-             "- `/arrow` – Use a lucky arrow on another member.\n"
-             "- `/blz-transfer` – Transfer coins to another member.\n"
-             "- `/espresso` – Use Espresso (regular or pro).\n"
-             "- `/explode` – Explode the voice channel (requires Bomber role).\n"
-             "- `/flash` – Flash a member.\n"
-             "- `/freeze` – Freeze a member for 15 minutes (prevents earning).\n"
-             "- `/ghost` – Send an anonymous message.\n"
-             "- `/trade` – Request a trade with another member.\n"
-             "- `/troll` – Change a member's nickname (requires Joker role).",
-             None),
             ('cp_info_text_ar', "", None),
             ('cp_info_text_en', "", None),
             ('lucky_common', None, 50),
@@ -379,6 +313,9 @@ async def init_db():
             ('daily_limit_ghost', 3, None),
             ('daily_limit_lucky_arrow', 2, None),
             ('daily_limit_time_freeze', 1, None),
+            ('daily_limit_smuggle_role', 5, None),
+            ('daily_limit_kamikaze_role', 3, None),
+            ('daily_limit_joker_role', 3, None),
             ('discount_item', "", None),
             ('discount_percent', 0, None),
             ('discount_start', "", None),
@@ -414,6 +351,28 @@ async def init_db():
                 ON CONFLICT (key) DO NOTHING
                 """,
                 key, v_str, v_int,
+            )
+
+        # Also seed info_text_ar / info_text_en only when absent.
+        for key, v_str in [
+            ('info_text_ar',
+             "## 📋 دليل Blade X الاقتصادي – الشامل\n\n"
+             "### 💰 نظام العملات والمكافآت\n"
+             "• **1000 BLZ** هدية ترحيبية عند الدخول.\n"
+             "• تكسب العملات عبر: الرسائل، الميديا، التفاعلات، والتواجد الصوتي.\n"),
+            ('info_text_en',
+             "## 📋 Blade X Economy Guide – Complete\n\n"
+             "### 💰 Currency & Rewards System\n"
+             "• **1000 BLZ** welcome bonus upon joining.\n"
+             "• Earn coins through messages, media, reactions, and voice activity.\n"),
+        ]:
+            await conn.execute(
+                """
+                INSERT INTO config (key, value_str, value_int)
+                VALUES ($1, $2, NULL)
+                ON CONFLICT (key) DO NOTHING
+                """,
+                key, v_str,
             )
 
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_users_balance ON users(balance)")
@@ -766,7 +725,6 @@ async def is_shop_banned(user_id):
         ban_until = row['shop_banned_until']
         if ban_until and ban_until > datetime.now(timezone.utc).replace(tzinfo=None):
             return row['shop_ban_reason']
-        # Ban expired: clear and DM the member (bilingual) — best-effort.
         await conn.execute(
             "UPDATE users SET shop_banned_until = NULL, shop_ban_reason = NULL WHERE user_id = $1",
             user_id,
@@ -1175,10 +1133,8 @@ async def send_temporary_dm(user, embed=None, view=None, duration=None, file=Non
 
 async def schedule_smuggler_role_removal(member: discord.Member, guild_id: int, expire_at: datetime):
     """
-    Best-effort early-warning DM + late-stage removal. The authoritative
-    expiration handler is check_expired_effects() which reads the DB and is
-    restart-safe. This function is only kept as a soft backstop with an
-    early 10-minute warning.
+    Best-effort early-warning DM + late-stage removal. Authoritative expiry
+    is handled by check_expired_effects() (DB-driven, restart-safe).
     """
     delay = max(0, (expire_at - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds())
     if delay > 600:
@@ -1191,8 +1147,6 @@ async def schedule_smuggler_role_removal(member: discord.Member, guild_id: int, 
     else:
         await asyncio.sleep(delay)
 
-    # Safety re-check against DB: only remove if the CURRENT stored expiry is
-    # in the past (i.e., no newer renewal has extended the role).
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT expire_time FROM active_effects WHERE user_id = $1 AND effect_type IN ('smuggler', 'smugpler')",
@@ -1456,13 +1410,22 @@ async def build_advanced_inventory(user_id, guild_id=None, lang="en"):
 
 
 # ==========================================
-# No-BLZ Voice Channels helper
+# No-BLZ Channels helper (text + voice)
 # ==========================================
 
-async def is_no_blz_voice_channel(channel_id):
-    """Returns True if the voice channel is excluded from voice rewards."""
+async def is_no_blz_channel(channel_id):
+    """Returns True if the channel (text or voice) is excluded from BLZ rewards."""
+    if not channel_id:
+        return False
     try:
         async with _db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT channel_id FROM no_blz_channels WHERE channel_id = $1",
+                channel_id,
+            )
+            if row:
+                return True
+            # Backward compat check on legacy table.
             row = await conn.fetchrow(
                 "SELECT channel_id FROM no_blz_voice_channels WHERE channel_id = $1",
                 channel_id,
@@ -3947,7 +3910,7 @@ class ShopQuantityModal(discord.ui.Modal):
         super().__init__(title="كمية الشراء / Purchase Quantity")
         self.item_key = item_key
         self.unit_price = unit_price
-        placeholder = f"{item_key} – {unit_price} {COIN_EMOJI} لكل وحدة"
+        placeholder = f"{item_key} – {unit_price} BLZ لكل وحدة"
         self.qty_input = discord.ui.TextInput(
             label="الكمية (1-50)",
             placeholder=placeholder,
@@ -4047,11 +4010,6 @@ class ShopDropdown(discord.ui.Select):
             item_emoji = self.ITEM_EMOJIS.get(item_key, "🪙")
             base_price = self.price_cache.get(item_key, 1000)
             discounted, discount_percent = self.discounted_prices.get(item_key, (base_price, 0))
-            # Discord's SelectOption renders ONE custom emoji via `emoji=`
-            # BEFORE the label. Custom-emoji markup inside labels is NOT
-            # parsed and would show as literal text. So:
-            #   • Normal items  → COIN_PARTIAL before the label
-            #   • Discounted    → DISCOUNT_PARTIAL before the label (with OFF tag)
             if discount_percent > 0:
                 label = (
                     f"{item_emoji} {item_name} - {discounted} "
@@ -4099,8 +4057,10 @@ class ShopDropdown(discord.ui.Select):
             await interaction.response.defer(ephemeral=True)
             view = ConfirmPurchaseView(interaction.user.id, item, 1, discounted_price)
             if discount_percent > 0:
+                # Round 4: currency emoji OUTSIDE the strikethrough portion.
                 price_display = (
-                    f"{strike_text(f'{base_price} {COIN_EMOJI}')} {discounted_price} {COIN_EMOJI} "
+                    f"{strike_text(str(base_price))} {COIN_EMOJI} → "
+                    f"{discounted_price} {COIN_EMOJI} "
                     f"**({discount_percent}% OFF)** {DISCOUNT_EMOJI}"
                 )
             else:
@@ -4157,14 +4117,18 @@ class ConfirmPurchaseView(discord.ui.View):
                 "❌ هذا ليس لك!\n❌ This is not for you!", ephemeral=True
             )
             return
-        await interaction.response.send_message(
-            "❌ تم إلغاء الشراء.\n❌ Purchase cancelled.", ephemeral=True
-        )
+        # Round 4: delete the entire purchase confirmation message instead of
+        # just appending a text acknowledgement.
+        self.stop()
         try:
-            await safe_delete_message(await interaction.original_response())
+            await interaction.response.defer()
         except Exception:
             pass
-        self.stop()
+        try:
+            if interaction.message:
+                await interaction.message.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+            print(f"[CancelPurchase] Failed to delete confirmation message: {e}")
 
 
 def get_item_column(item_name: str) -> str:
@@ -4551,6 +4515,82 @@ def create_balance_card(username, balance, discord_id, date_str):
 
 
 # ==========================================
+# Feedback Modal + Button
+# ==========================================
+
+class FeedbackModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="📝 Feedback / Suggestions / Complaints")
+        self.feedback_input = discord.ui.TextInput(
+            label="Your message / رسالتك",
+            style=discord.TextStyle.long,
+            required=True,
+            max_length=1800,
+            placeholder="اكتب رأيك، اقتراحك، أو شكواك هنا... / Write your feedback here...",
+        )
+        self.add_item(self.feedback_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        text = self.feedback_input.value.strip()
+        if not text:
+            await interaction.response.send_message(
+                "❌ لا يمكن إرسال رسالة فارغة.\n❌ Cannot send an empty message.",
+                ephemeral=True,
+            )
+            return
+
+        channel = BOT.get_channel(FEEDBACK_CHANNEL_ID)
+        if channel is None:
+            try:
+                channel = await BOT.fetch_channel(FEEDBACK_CHANNEL_ID)
+            except Exception as e:
+                print(f"[Feedback] Failed to fetch channel {FEEDBACK_CHANNEL_ID}: {e}")
+                channel = None
+
+        if channel is None:
+            await interaction.response.send_message(
+                "❌ تعذّر إرسال الملاحظة حالياً (قناة الاستقبال غير متاحة).\n"
+                "❌ Could not send your feedback right now (target channel unavailable).",
+                ephemeral=True,
+            )
+            return
+
+        embed = discord.Embed(
+            title="📝 ملاحظة / اقتراح / شكوى — Feedback",
+            color=discord.Color.from_rgb(139, 69, 19),
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(
+            name=f"{interaction.user} ({interaction.user.id})",
+            icon_url=str(interaction.user.display_avatar.url),
+        )
+        embed.add_field(name="👤 User", value=interaction.user.mention, inline=True)
+        embed.add_field(name="🆔 User ID", value=f"`{interaction.user.id}`", inline=True)
+        embed.add_field(name="📨 Message", value=text[:1024] if len(text) <= 1024 else text[:1021] + "...", inline=False)
+        embed.set_footer(text="Blade X — Feedback System")
+
+        try:
+            await channel.send(embed=embed)
+        except Exception as e:
+            print(f"[Feedback] Failed to send feedback to {FEEDBACK_CHANNEL_ID}: {e}")
+            await interaction.response.send_message(
+                "❌ حدث خطأ أثناء إرسال الملاحظة، حاول مرة أخرى لاحقاً.\n"
+                "❌ An error occurred while sending your feedback, please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        await async_log_action(
+            interaction.user.id, "FEEDBACK_SUBMIT",
+            f"Feedback submitted: {text[:200]}",
+        )
+        await interaction.response.send_message(
+            "✅ تم إرسال ملاحظتك بنجاح!\n✅ Your feedback has been sent successfully!",
+            ephemeral=True,
+        )
+
+
+# ==========================================
 # Control Panel View
 # ==========================================
 
@@ -4869,6 +4909,26 @@ class ControlPanelView(discord.ui.View):
 
         asyncio.create_task(delete_daily_task_msg())
 
+    @discord.ui.button(
+        emoji=discord.PartialEmoji(name=FEEDBACK_EMOJI_NAME, id=FEEDBACK_EMOJI_ID),
+        style=discord.ButtonStyle.secondary,
+        custom_id="cp_feedback", row=2,
+    )
+    async def feedback_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        # Feedback is open to all hub users — no registration gate.
+        try:
+            await interaction.response.send_modal(FeedbackModal())
+        except Exception as e:
+            print(f"[Feedback] Failed to open modal: {e}")
+            try:
+                await interaction.response.send_message(
+                    "❌ تعذّر فتح نموذج الملاحظات، حاول لاحقاً.\n"
+                    "❌ Could not open the feedback form, try again later.",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+
     @discord.ui.button(emoji=EMOJI_INFO, style=discord.ButtonStyle.secondary,
                        custom_id="cp_info_manual", row=2)
     async def info_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -5075,7 +5135,6 @@ async def complete_daily_task(user_id):
                     return
                 task_id, reward_type, reward_value = row
 
-        # Round 3: Time-frozen members don't earn bot coins.
         if await is_time_frozen_async(user_id):
             await async_log_action(
                 user_id, "DAILY_TASK_SKIPPED_FROZEN",
@@ -5682,14 +5741,14 @@ async def on_message(message):
     if await async_is_economy_banned(message.author.id):
         await BOT.process_commands(message)
         return
-    # Round 3: shop-banned members cannot earn coins from the bot, but they
-    # may still chat normally.
     if await async_is_shop_banned(message.author.id):
         await BOT.process_commands(message)
         return
-    # Round 3: Time Freeze only blocks coin earnings. It MUST NOT delete
-    # messages, mute, timeout, or otherwise restrict the member.
     if await is_time_frozen_async(message.author.id):
+        await BOT.process_commands(message)
+        return
+    # Round 4: channel-scoped No-BLZ zone (text channel).
+    if await is_no_blz_channel(message.channel.id):
         await BOT.process_commands(message)
         return
     if await is_flashbanged(message.author.id):
@@ -5767,6 +5826,9 @@ async def on_reaction_add(reaction, user):
     if await async_is_shop_banned(user.id):
         return
     if await is_time_frozen_async(user.id):
+        return
+    # Round 4: channel-scoped No-BLZ zone.
+    if await is_no_blz_channel(reaction.message.channel.id):
         return
     if await check_cooldown(user.id, "reaction", 3):
         interaction_reward = await async_get_config_int('interaction_reward') or 10
@@ -5956,16 +6018,24 @@ async def check_expired_effects():
                     user_id, effect_type,
                 )
 
+        # Joker target expiry: restore ORIGINAL nickname (Round 4).
         async with _db_pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT user_id, guild_id FROM joker_targets WHERE expire_time <= $1", now_dt
+                "SELECT user_id, guild_id, original_name FROM joker_targets WHERE expire_time <= $1",
+                now_dt,
             )
-        for u_id, g_id in rows:
+        for u_id, g_id, original_name in rows:
             g = BOT.get_guild(g_id)
             if g:
                 try:
                     m = await g.fetch_member(u_id)
-                    await m.edit(nick=None, reason="Joker Troll Expired")
+                    try:
+                        await m.edit(
+                            nick=original_name if original_name else None,
+                            reason="Joker Troll Expired (restoring original name)",
+                        )
+                    except Exception as exc:
+                        print(f"[JokerExpiry] Nickname restore failed for {u_id}: {exc}")
                 except Exception:
                     pass
             async with _db_pool.acquire() as conn:
@@ -6003,9 +6073,8 @@ async def voice_rewards_engine():
             if await async_is_shop_banned(user_id):
                 continue
             voice_channel = member.voice.channel
-            # Round 3: /no-blz voice channels give zero voice coins but do
-            # not restrict the member in any way.
-            if await is_no_blz_voice_channel(voice_channel.id):
+            # Round 4: channel-scoped No-BLZ zone (voice).
+            if await is_no_blz_channel(voice_channel.id):
                 continue
             active_members = [
                 m for m in voice_channel.members
@@ -6371,19 +6440,23 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
             return
 
         troll_nick = new_funny_name[:32]
+        # Round 4: capture the ORIGINAL nickname before we change it so that
+        # /joker-name-remove and the auto-expiry task can restore it exactly.
+        original_nick = member.nick  # None means username default
         expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=4)
         try:
             await member.edit(nick=troll_nick, reason="Trolled by The Joker!")
             await conn.execute(
                 """
-                INSERT INTO joker_targets (user_id, guild_id, trolled_name, expire_time)
-                VALUES ($1, $2, $3, $4)
+                INSERT INTO joker_targets (user_id, guild_id, trolled_name, expire_time, original_name)
+                VALUES ($1, $2, $3, $4, $5)
                 ON CONFLICT (user_id) DO UPDATE SET
                     guild_id = EXCLUDED.guild_id,
                     trolled_name = EXCLUDED.trolled_name,
-                    expire_time = EXCLUDED.expire_time
+                    expire_time = EXCLUDED.expire_time,
+                    original_name = EXCLUDED.original_name
                 """,
-                member.id, actor.guild.id, troll_nick, expire_dt,
+                member.id, actor.guild.id, troll_nick, expire_dt, original_nick,
             )
             await conn.execute(
                 "UPDATE users SET joker_trolls = joker_trolls - 1 WHERE user_id = $1", actor.id
@@ -7025,6 +7098,10 @@ async def admin_set_daily_offer(interaction: discord.Interaction,
     app_commands.Choice(name="Advanced Shield", value="advanced_shield"),
     app_commands.Choice(name="Espresso Basic", value="espresso_basic"),
     app_commands.Choice(name="Espresso Pro", value="espresso_pro"),
+    # Round 4: role items added.
+    app_commands.Choice(name="Smuggler", value="smuggle_role"),
+    app_commands.Choice(name="Kamikaze", value="kamikaze_role"),
+    app_commands.Choice(name="Joker", value="joker_role"),
 ])
 async def admin_set_daily_limit(interaction: discord.Interaction,
                                item: app_commands.Choice[str],
@@ -7551,12 +7628,19 @@ async def item_take_all(interaction: discord.Interaction,
 async def clear_effects(ctx, member: discord.Member):
     async with _db_pool.acquire() as conn:
         await conn.execute("DELETE FROM active_effects WHERE user_id = $1", member.id)
+        # Joker cleanup: restore original name before removing the row.
+        row = await conn.fetchrow(
+            "SELECT original_name FROM joker_targets WHERE user_id = $1", member.id
+        )
         await conn.execute("DELETE FROM joker_targets WHERE user_id = $1", member.id)
     try:
         if member.voice:
             await member.edit(mute=False)
         await member.timeout(None)
-        await member.edit(nick=None)
+        if row and row['original_name'] is not None:
+            await member.edit(nick=row['original_name'])
+        else:
+            await member.edit(nick=None)
     except Exception:
         pass
     await ctx.send(
@@ -7578,6 +7662,9 @@ _REMOVE_DATA_TABLES = [
     "voice_tracking",
     "joker_targets",
     "active_effects",
+    "no_blz_channels",
+    "no_blz_voice_channels",
+    "blacklisted_channels",
     "users",
     "steam_keys",
 ]
@@ -7609,7 +7696,10 @@ class RemoveDataConfirmView(discord.ui.View):
             async with _db_pool.acquire() as conn:
                 async with conn.transaction():
                     for table in _REMOVE_DATA_TABLES:
-                        await conn.execute(f"DELETE FROM {table}")
+                        try:
+                            await conn.execute(f"DELETE FROM {table}")
+                        except Exception as inner_e:
+                            print(f"[RemoveData] Skipping {table}: {inner_e}")
             await interaction.followup.send(
                 "✅ تم حذف جميع البيانات (المستخدمين والبوت) بنجاح — الجداول والبنية سليمة.\n"
                 "✅ All data (users & bot) wiped successfully — tables & schema intact.",
@@ -7832,66 +7922,265 @@ async def slash_unban_shop(interaction: discord.Interaction, member: discord.Mem
 
 
 # ==========================================
-# Round 3: /no-blz and /no-blz-remove
+# Round 4: /no-blz (text+voice), /no-blz-remove,
+# /add-blz, /offers-manage, /joker-name-remove
 # ==========================================
 
-@BOT.tree.command(name="no-blz", description="منع كسب العملات من غرفة صوتية (Admin only)")
+@BOT.tree.command(name="no-blz", description="منع كسب العملات من قناة (نصية أو صوتية) (Admin only)")
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
-@app_commands.describe(channel="الغرفة الصوتية / Voice channel")
-async def slash_no_blz(interaction: discord.Interaction, channel: discord.VoiceChannel):
+@app_commands.describe(channel="القناة (نصية أو صوتية) / Channel (text or voice)")
+async def slash_no_blz(interaction: discord.Interaction, channel: discord.abc.GuildChannel):
     if not await is_admin_interaction(interaction):
+        return
+    if not isinstance(channel, (discord.TextChannel, discord.VoiceChannel,
+                                discord.Thread, discord.ForumChannel)):
+        await interaction.response.send_message(
+            "❌ هذا النوع من القنوات غير مدعوم.\n❌ This channel type is not supported.",
+            ephemeral=True,
+        )
         return
     async with _db_pool.acquire() as conn:
         try:
             await conn.execute(
-                "INSERT INTO no_blz_voice_channels (channel_id) VALUES ($1)",
+                "INSERT INTO no_blz_channels (channel_id) VALUES ($1)",
                 channel.id,
             )
         except asyncpg.UniqueViolationError:
             await interaction.response.send_message(
-                f"⚠️ الغرفة {channel.mention} ممنوعة بالفعل من كسب العملات.\n"
-                f"⚠️ {channel.mention} is already excluded from voice rewards.",
+                f"⚠️ القناة {channel.mention} ممنوعة بالفعل من كسب العملات.\n"
+                f"⚠️ {channel.mention} is already excluded from BLZ rewards.",
                 ephemeral=True,
             )
             return
     await interaction.response.send_message(
-        f"✅ تم تعطيل كسب العملات في الغرفة الصوتية {channel.mention}!\n"
-        f"✅ Voice rewards disabled in {channel.mention}!",
+        f"✅ تم تعطيل كسب العملات في القناة {channel.mention}!\n"
+        f"✅ BLZ rewards disabled in {channel.mention}!",
         ephemeral=True,
     )
     await async_log_action(
         interaction.user.id, "NO_BLZ_ADD",
-        f"منع كسب العملات من الغرفة {channel.id} ({channel.name})",
+        f"منع كسب العملات من القناة {channel.id} ({getattr(channel, 'name', 'unknown')})",
     )
 
 
-@BOT.tree.command(name="no-blz-remove", description="إزالة قيد منع العملات من غرفة صوتية (Admin only)")
+@BOT.tree.command(name="no-blz-remove", description="إزالة قيد منع العملات من قناة (Admin only)")
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
-@app_commands.describe(channel="الغرفة الصوتية / Voice channel")
-async def slash_no_blz_remove(interaction: discord.Interaction, channel: discord.VoiceChannel):
+@app_commands.describe(channel="القناة (نصية أو صوتية) / Channel (text or voice)")
+async def slash_no_blz_remove(interaction: discord.Interaction, channel: discord.abc.GuildChannel):
     if not await is_admin_interaction(interaction):
         return
     async with _db_pool.acquire() as conn:
         result = await conn.execute(
+            "DELETE FROM no_blz_channels WHERE channel_id = $1", channel.id
+        )
+        # Clean legacy table too.
+        await conn.execute(
             "DELETE FROM no_blz_voice_channels WHERE channel_id = $1", channel.id
         )
     if result == "DELETE 0":
         await interaction.response.send_message(
-            f"⚠️ الغرفة {channel.mention} غير ممنوعة من كسب العملات.\n"
-            f"⚠️ {channel.mention} is not currently excluded from voice rewards.",
+            f"⚠️ القناة {channel.mention} غير ممنوعة من كسب العملات.\n"
+            f"⚠️ {channel.mention} is not currently excluded from BLZ rewards.",
             ephemeral=True,
         )
         return
     await interaction.response.send_message(
-        f"✅ تم إزالة قيد منع العملات من الغرفة {channel.mention}!\n"
-        f"✅ Voice rewards re-enabled in {channel.mention}!",
+        f"✅ تم إزالة قيد منع العملات من القناة {channel.mention}!\n"
+        f"✅ BLZ rewards re-enabled in {channel.mention}!",
         ephemeral=True,
     )
     await async_log_action(
         interaction.user.id, "NO_BLZ_REMOVE",
-        f"إزالة منع كسب العملات من الغرفة {channel.id} ({channel.name})",
+        f"إزالة منع كسب العملات من القناة {channel.id} ({getattr(channel, 'name', 'unknown')})",
+    )
+
+
+@BOT.tree.command(name="add-blz", description="إضافة عملات BLZ لعضو بواسطة الإدارة (Admin only)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.describe(member="العضو المستلم / Recipient", amount="المبلغ / Amount")
+async def slash_add_blz(interaction: discord.Interaction, member: discord.Member, amount: int):
+    if not await is_admin_interaction(interaction):
+        return
+    if amount <= 0:
+        await interaction.response.send_message(
+            "❌ المبلغ يجب أن يكون أكبر من صفر!\n❌ Amount must be greater than zero!",
+            ephemeral=True,
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+    await async_update_balance(member.id, amount, f"admin add: {amount} BLZ")
+    try:
+        await send_item_balance_dm(
+            member,
+            f"تم إضافة {amount} {COIN_EMOJI} إلى رصيدك بواسطة الإدارة.\nAdded {amount} {COIN_EMOJI} to your balance by an admin.",
+            amount=amount, executor=interaction.user,
+        )
+    except Exception as e:
+        print(f"[add-blz] DM failed for {member.id}: {e}")
+    await async_log_action(
+        interaction.user.id, "ADMIN_ADD_BLZ",
+        f"أضاف {amount} BLZ لـ {member.name} ({member.id})",
+    )
+    await interaction.followup.send(
+        f"✅ تم إضافة {amount} {COIN_EMOJI} إلى {member.mention}!\n"
+        f"✅ Added {amount} {COIN_EMOJI} to {member.mention}!",
+        ephemeral=True,
+    )
+
+
+@BOT.tree.command(name="offers-manage", description="عرض وإدارة العروض الحالية في المتجر (Admin only)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def slash_offers_manage(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    discounts, expiry = await get_discount_cycle()
+    now_utc = datetime.now(timezone.utc)
+    remaining_seconds = max(0, int((expiry - now_utc).total_seconds())) if expiry else 0
+    hours = remaining_seconds // 3600
+    minutes = (remaining_seconds % 3600) // 60
+
+    embed = discord.Embed(
+        title="🎁 إدارة العروض / Offers Manager",
+        color=discord.Color.gold(),
+    )
+    if not discounts:
+        embed.description = "لا توجد عروض نشطة حالياً.\nNo active offers right now."
+    else:
+        for item_key, percent in discounts.items():
+            base = await get_price(item_key)
+            discounted = int(base * (1 - percent / 100))
+            # Round 4: currency emoji OUTSIDE strikethrough.
+            embed.add_field(
+                name=f"• {item_key}",
+                value=(
+                    f"خصم {percent}% | "
+                    f"{strike_text(str(base))} {COIN_EMOJI} → {discounted} {COIN_EMOJI} "
+                    f"**({percent}% OFF)** {DISCOUNT_EMOJI}"
+                ),
+                inline=False,
+            )
+    if expiry:
+        try:
+            expiry_str = expiry.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+        except Exception:
+            expiry_str = str(expiry)
+        embed.set_footer(
+            text=f"ينتهي: {expiry_str} | متبقي: {hours}h {minutes}m / Expires: {expiry_str}"
+        )
+
+    view = OffersManageView()
+    await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+
+class OffersManageView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=180)
+
+    @discord.ui.button(label="🎲 تجديد العروض / Roll New Offers", style=discord.ButtonStyle.primary)
+    async def roll_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "❌ تحتاج صلاحيات Administrator.\n❌ Administrator permissions required.",
+                ephemeral=True,
+            )
+            return
+        try:
+            new_discounts = await generate_discount_cycle()
+            now_utc = datetime.now(timezone.utc)
+            new_expiry = now_utc + timedelta(hours=24)
+            await set_config_str('discount_items', json.dumps(new_discounts))
+            await set_config_str('discount_cycle_expiry', new_expiry.isoformat())
+            await async_log_action(
+                interaction.user.id, "OFFERS_MANAGE_ROLL",
+                f"New discount cycle: {new_discounts}",
+            )
+            await interaction.response.send_message(
+                "✅ تم توليد عروض جديدة لمدة 24 ساعة!\n✅ New offers rolled for 24 hours!",
+                ephemeral=True,
+            )
+        except Exception as e:
+            await interaction.response.send_message(
+                f"❌ فشل التجديد: {e}\n❌ Roll failed: {e}", ephemeral=True
+            )
+
+    @discord.ui.button(label="🗑️ إلغاء العروض / Clear Offers", style=discord.ButtonStyle.danger)
+    async def clear_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "❌ تحتاج صلاحيات Administrator.\n❌ Administrator permissions required.",
+                ephemeral=True,
+            )
+            return
+        try:
+            await set_config_str('discount_items', json.dumps({}))
+            await set_config_str('discount_cycle_expiry', "")
+            await set_config_str('daily_offer_item', "")
+            await set_config_int('daily_offer_discount', 0)
+            await set_config_str('daily_offer_expiry', "")
+            await async_log_action(
+                interaction.user.id, "OFFERS_MANAGE_CLEAR", "Cleared active discounts",
+            )
+            await interaction.response.send_message(
+                "✅ تم إلغاء جميع العروض النشطة.\n✅ All active offers cleared.",
+                ephemeral=True,
+            )
+        except Exception as e:
+            await interaction.response.send_message(
+                f"❌ فشل الإلغاء: {e}\n❌ Clear failed: {e}", ephemeral=True
+            )
+
+
+@BOT.tree.command(name="joker-name-remove", description="إعادة اسم عضو إلى أصله قبل تأثير Joker (Admin only)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.describe(member="العضو المستهدف / Target member")
+async def slash_joker_name_remove(interaction: discord.Interaction, member: discord.Member):
+    if not await is_admin_interaction(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    async with _db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT original_name, trolled_name, guild_id FROM joker_targets WHERE user_id = $1",
+            member.id,
+        )
+        if not row:
+            await interaction.followup.send(
+                f"⚠️ {member.mention} ليس لديه تأثير Joker نشط.\n"
+                f"⚠️ {member.mention} has no active Joker effect.",
+                ephemeral=True,
+            )
+            return
+        original_name = row['original_name']
+        trolled_name = row['trolled_name']
+        await conn.execute(
+            "DELETE FROM joker_targets WHERE user_id = $1", member.id
+        )
+
+    try:
+        await member.edit(
+            nick=original_name if original_name else None,
+            reason=f"Joker name reset by {interaction.user}",
+        )
+    except Exception as e:
+        await interaction.followup.send(
+            f"❌ فشل إعادة الاسم: {e}\n❌ Failed to restore name: {e}", ephemeral=True
+        )
+        return
+
+    await async_log_action(
+        interaction.user.id, "JOKER_NAME_REMOVE",
+        f"أعاد اسم {member.name} من '{trolled_name}' إلى '{original_name}'",
+    )
+    await interaction.followup.send(
+        f"✅ تم إعادة اسم {member.mention} إلى الاسم الأصلي.\n"
+        f"✅ {member.mention}'s nickname restored to the original.",
+        ephemeral=True,
     )
 
 
@@ -8294,9 +8583,10 @@ async def on_ready():
                     await asyncio.sleep(retry_delay * attempt)
 
     print(
-        "------ System Engines Active v9.6 (PostgreSQL, Async, Bilingual UI, "
+        "------ System Engines Active v9.7 (PostgreSQL, Async, Bilingual UI, "
         "Persistent Hub, Discount Engine, Guild-Only Admin Slash Commands, "
-        "No-BLZ Voice Zones, Shop-Ban Scope, Time Freeze = Coins-Only) ------"
+        "No-BLZ Text+Voice Zones, Shop-Ban Scope, Time Freeze = Coins-Only, "
+        "Feedback Button, Joker Original-Name Restore) ------"
     )
 
 
