@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # ============================================================
-#  BLZ ARENA v8.4
+#  BLZ ARENA v8.5
 #  - Online games: Tic-Tac-Toe only (Mines Duel removed)
 #  - Blackjack Online removed (solo still works)
 #  - Discord webhook logging: async, deduplicated, non-blocking
-#    * _post_embed now checks status_code and logs result
-#    * flipcoin + slot now use real DB play_id for dedup
+#    * flush=True on all [discord-log] prints (fixes Gunicorn
+#      block-buffering that hid events in production logs)
+#    * verbose trace at every stage (queue → worker → post)
+#    * _post_embed prints status_code + first 500 chars of body
+#    * flipcoin + slot use real DB play_id for dedup
 #    * queue-full is logged instead of silently swallowed
-#  - Solo result logging
+#  - Solo result logging on every real game finalization
 #  - All server-authoritative
 # ============================================================
 
@@ -26,6 +29,13 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+# Force line-buffered stdout so [discord-log] prints show up
+# immediately in Gunicorn/Render log streams.
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 load_dotenv(override=True, encoding="utf-8")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -40,7 +50,7 @@ DISCORD_LOG_WEBHOOK   = os.getenv("DISCORD_LOG_WEBHOOK", "").strip()
 DISCORD_LOG_CHANNEL   = os.getenv("DISCORD_LOG_CHANNEL_ID", "1552768519270305902")
 
 def _stable_secret():
-    return hashlib.sha256((DATABASE_URL + "::blz-arena::v8.4").encode()).hexdigest()
+    return hashlib.sha256((DATABASE_URL + "::blz-arena::v8.5").encode()).hexdigest()
 
 FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY") or _stable_secret()
 ARENA_PORT = int(os.getenv("ARENA_PORT", "8100"))
@@ -51,8 +61,8 @@ STANDARD_BETS = [100, 200, 300, 400, 500, 1000]
 def valid_standard_bet(bet):
     return isinstance(bet, int) and bet in STANDARD_BETS
 
-print(f"[BLZ ARENA v8.4] Python {sys.version.split()[0]} | psycopg {psycopg.__version__}")
-print(f"[BLZ ARENA] discord-log={'ON' if DISCORD_LOG_WEBHOOK else 'OFF'}")
+print(f"[BLZ ARENA v8.5] Python {sys.version.split()[0]} | psycopg {psycopg.__version__}", flush=True)
+print(f"[BLZ ARENA] discord-log={'ON' if DISCORD_LOG_WEBHOOK else 'OFF'}", flush=True)
 
 # ------------------------------------------------------------
 #  DB POOL
@@ -71,7 +81,7 @@ _pool = ConnectionPool(
     open=True, timeout=15,
 )
 with _pool.connection() as _c: _c.execute("SELECT 1")
-print("[DB] pool ready")
+print("[DB] pool ready", flush=True)
 
 # ------------------------------------------------------------
 #  SCHEMA
@@ -111,7 +121,7 @@ def _schema():
                 "ALTER TABLE arena_lobbies ADD COLUMN IF NOT EXISTS max_players INT DEFAULT 2",
             ]:
                 try: c.execute(stmt)
-                except Exception as e: print(f"[migration] {e}")
+                except Exception as e: print(f"[migration] {e}", flush=True)
             c.execute("""
                 CREATE TABLE IF NOT EXISTS arena_lobby_players (
                     code TEXT NOT NULL, user_id BIGINT NOT NULL, seat INT NOT NULL,
@@ -130,9 +140,9 @@ def _schema():
                     started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ)
             """)
             try: c.execute("ALTER TABLE arena_matches ADD COLUMN IF NOT EXISTS players_json TEXT DEFAULT '[]'")
-            except Exception as e: print(f"[migration] {e}")
+            except Exception as e: print(f"[migration] {e}", flush=True)
             try: c.execute("ALTER TABLE arena_matches ADD COLUMN IF NOT EXISTS lobby_code TEXT")
-            except Exception as e: print(f"[migration] {e}")
+            except Exception as e: print(f"[migration] {e}", flush=True)
             c.execute("""
                 CREATE TABLE IF NOT EXISTS arena_log (
                     id BIGSERIAL PRIMARY KEY, user_id BIGINT, action TEXT NOT NULL,
@@ -140,7 +150,7 @@ def _schema():
             """)
 
 _schema()
-print("[DB] schema verified")
+print("[DB] schema verified", flush=True)
 
 # ------------------------------------------------------------
 #  DISCORD USER CACHE
@@ -165,7 +175,7 @@ def _duser(uid):
                     avatar = f"https://cdn.discordapp.com/avatars/{uid}/{av}.{ext}?size=128"
                 else:
                     avatar = "https://cdn.discordapp.com/embed/avatars/0.png"
-        except Exception as e: print(f"[DiscordAPI] {uid}: {e}")
+        except Exception as e: print(f"[DiscordAPI] {uid}: {e}", flush=True)
     _uc[uid] = (name, avatar, now + _UC_TTL)
     return name, avatar
 
@@ -181,47 +191,65 @@ _log_sent_lock = threading.Lock()
 
 def _post_embed(embed: dict):
     if not DISCORD_LOG_WEBHOOK:
+        print("[discord-log] _post_embed skipped: no webhook configured", flush=True)
         return
+    title = embed.get("title", "?")
     try:
+        print(f"[discord-log] posting title={title!r}", flush=True)
         response = requests.post(
             DISCORD_LOG_WEBHOOK,
             json={"embeds": [embed]},
             timeout=6,
         )
-        body = (response.text or "")[:200]
-        print(f"[discord-log] status={response.status_code} body={body}")
+        body = (response.text or "")[:500]
+        print(f"[discord-log] status={response.status_code} body={body}", flush=True)
         response.raise_for_status()
     except Exception as e:
-        print(f"[discord-log] {type(e).__name__}: {e}")
+        print(f"[discord-log] {type(e).__name__}: {e}", flush=True)
 
 def _log_worker():
-    print("[discord-log] worker started")
+    print("[discord-log] worker started", flush=True)
     while True:
         try:
             embed = _log_q.get()
             if embed is None:
+                print("[discord-log] worker received sentinel; exiting", flush=True)
                 return
+            title = embed.get("title", "?")
+            print(f"[discord-log] worker got title={title!r} qsize={_log_q.qsize()}", flush=True)
             _post_embed(embed)
         except Exception as e:
-            print(f"[discord-log-worker] {e}")
+            print(f"[discord-log-worker] {type(e).__name__}: {e}", flush=True)
 
-threading.Thread(target=_log_worker, daemon=True, name="blz-discord-log").start()
+_log_worker_thread = threading.Thread(
+    target=_log_worker, daemon=True, name="blz-discord-log"
+)
+_log_worker_thread.start()
+print(
+    f"[discord-log] configured={'yes' if DISCORD_LOG_WEBHOOK else 'no'} "
+    f"worker_alive={_log_worker_thread.is_alive()}",
+    flush=True,
+)
 
 def _enqueue_embed(embed: dict, dedup_key: str = None):
     if not DISCORD_LOG_WEBHOOK:
+        print(f"[discord-log] enqueue skipped (no webhook) key={dedup_key}", flush=True)
         return
     if dedup_key:
         with _log_sent_lock:
             if dedup_key in _log_sent:
+                print(f"[discord-log] dedup skip key={dedup_key}", flush=True)
                 return
             _log_sent.add(dedup_key)
             if len(_log_sent) > 2000:
                 for k in list(_log_sent)[:500]:
                     _log_sent.discard(k)
+    print(f"[discord-log] enqueue key={dedup_key}", flush=True)
     try:
         _log_q.put_nowait(embed)
+        print(f"[discord-log] queue put key={dedup_key} qsize={_log_q.qsize()}", flush=True)
     except _queue.Full:
-        print(f"[discord-log] queue is full; dropping embed (dedup_key={dedup_key})")
+        print(f"[discord-log] queue full key={dedup_key}", flush=True)
 
 def _money_field(n) -> str:
     try:
@@ -230,7 +258,9 @@ def _money_field(n) -> str:
         return f"🪙 **{n}**"
 
 def log_match_start(m: dict, player_ids: list):
-    if not DISCORD_LOG_WEBHOOK: return
+    if not DISCORD_LOG_WEBHOOK:
+        print(f"[discord-log] match_start skipped (no webhook) match={m.get('id')}", flush=True)
+        return
     lines = [f"• **{dname(p)}** (`{p}`)" for p in player_ids]
     embed = {
         "title": f"🎮 Match Started — {m.get('game','?')}",
@@ -245,10 +275,13 @@ def log_match_start(m: dict, player_ids: list):
             {"name": "Status",    "value": "`active`", "inline": True},
         ],
     }
-    _enqueue_embed(embed, dedup_key=f"start:{m.get('id')}")
+    print(f"[discord-log] match_start queued match={m.get('id')} game={m.get('game')}", flush=True)
+    _enqueue_embed(embed, dedup_key=f"match-start:{m.get('id')}")
 
 def log_match_result(m: dict, player_ids: list, outcome: str):
-    if not DISCORD_LOG_WEBHOOK: return
+    if not DISCORD_LOG_WEBHOOK:
+        print(f"[discord-log] match_result skipped (no webhook) match={m.get('id')}", flush=True)
+        return
     names = {p: dname(p) for p in player_ids}
     winner = m.get("winner_id")
     stake  = int(m.get("stake") or 0)
@@ -284,14 +317,22 @@ def log_match_result(m: dict, player_ids: list, outcome: str):
 
     fields.append({"name": "Status", "value": f"`{outcome}`", "inline": True})
 
+    print(f"[discord-log] match_result queued match={m.get('id')} outcome={outcome}", flush=True)
     _enqueue_embed({
         "title": f"🏁 Game Result — {m.get('game','?')}",
         "color": color,
         "fields": fields,
-    }, dedup_key=f"result:{m.get('id')}")
+    }, dedup_key=f"match-result:{m.get('id')}")
 
 def log_solo_result(uid: int, game: str, gid, bet: int, payout: int, extra: dict = None):
-    if not DISCORD_LOG_WEBHOOK: return
+    if not DISCORD_LOG_WEBHOOK:
+        print(f"[discord-log] solo_result skipped (no webhook) game={game} gid={gid}", flush=True)
+        return
+    print(
+        f"[discord-log] solo_result queued game={game} gid={gid} uid={uid} "
+        f"bet={bet} payout={payout}",
+        flush=True,
+    )
     net = int(payout) - int(bet)
     color = 0x3ECF8E if net > 0 else (0x9AA1AD if net == 0 else 0xFF5A6C)
     fields = [
@@ -305,11 +346,12 @@ def log_solo_result(uid: int, game: str, gid, bet: int, payout: int, extra: dict
     if extra:
         for k, v in extra.items():
             fields.append({"name": str(k), "value": str(v), "inline": True})
+    dedup_key = f"solo:{game}:{gid}:{uid}"
     _enqueue_embed({
         "title": f"🎯 Solo Result — {game}",
         "color": color,
         "fields": fields,
-    }, dedup_key=f"solo:{game}:{gid}")
+    }, dedup_key=dedup_key)
 
 # ------------------------------------------------------------
 #  DB HELPERS
@@ -326,7 +368,7 @@ def db_log(uid, action, details):
                 c.execute("INSERT INTO arena_log (user_id, action, details) VALUES (%s,%s,%s)",
                           (uid, action, details))
     except Exception as e:
-        print(f"[log] {e}")
+        print(f"[log] {e}", flush=True)
 
 def _rng(): return secrets.SystemRandom()
 
@@ -614,6 +656,9 @@ def memory_submit(uid, gid, submitted):
     try: submitted = [int(x) for x in submitted]
     except Exception: return None, "Invalid submission"
     final = None
+    correct = False
+    current = None
+    st = None
     with _pool.connection() as c:
         with c.transaction():
             cur = c.execute("SELECT * FROM arena_solo_games WHERE id=%s AND user_id=%s FOR UPDATE",(gid,uid))
@@ -1016,7 +1061,7 @@ def lobby_start(code, uid):
     try:
         log_match_start(log_payload, log_players)
     except Exception as e:
-        print(f"[log_match_start] {e}")
+        print(f"[log_match_start] {type(e).__name__}: {e}", flush=True)
     return mid, None
 
 def lobby_finish_round(code):
@@ -1108,7 +1153,7 @@ def xo_move(mid, uid, cell):
             if row: lobby_finish_round(row["code"])
         if log_payload:
             try: log_match_result(log_payload, log_players, log_outcome)
-            except Exception as e: print(f"[log_match_result] {e}")
+            except Exception as e: print(f"[log_match_result] {type(e).__name__}: {e}", flush=True)
     return {"match": _match_public(m), "state": st}, None
 
 # ============================================================
@@ -1179,7 +1224,7 @@ def auth_callback():
             headers={"Authorization": f"Bearer {access}"}, timeout=15)
         me.raise_for_status(); ud = me.json()
     except Exception as e:
-        print(f"[OAuth] token exchange failed: {e}")
+        print(f"[OAuth] token exchange failed: {e}", flush=True)
         return redirect("/?auth=error&reason=oauth_failed")
     uid = int(ud["id"])
     session.permanent = True
@@ -1206,7 +1251,7 @@ def api_me():
     uid = current_uid()
     try: u = db_user(uid)
     except Exception as e:
-        print(f"[api_me] {e}"); return jsonify({"error":"database_error"}), 500
+        print(f"[api_me] {e}", flush=True); return jsonify({"error":"database_error"}), 500
     if not u:
         return jsonify({"user_id":uid,"balance":0,
                         "username":session.get("username",str(uid)),
@@ -1384,7 +1429,7 @@ def api_lobby_create():
         if err: return jsonify({"error":err}), 400
         return jsonify({"code":code})
     except Exception as e:
-        print(f"[lobby_create] {type(e).__name__}: {e}")
+        print(f"[lobby_create] {type(e).__name__}: {e}", flush=True)
         return jsonify({"error":"lobby_create_failed: "+str(e)}), 500
 
 @app.route("/api/lobby/<code>")
@@ -1526,6 +1571,6 @@ def index(): return Response(HTML, mimetype="text/html")
 def lobby_page(code): return Response(HTML, mimetype="text/html")
 
 if __name__ == "__main__":
-    print(f"[BLZ ARENA] listening on 0.0.0.0:{ARENA_PORT}")
-    print(f"[BLZ ARENA] fee={ARENA_FEE_PERCENT}%  bets={STANDARD_BETS}")
+    print(f"[BLZ ARENA] listening on 0.0.0.0:{ARENA_PORT}", flush=True)
+    print(f"[BLZ ARENA] fee={ARENA_FEE_PERCENT}%  bets={STANDARD_BETS}", flush=True)
     app.run(host="0.0.0.0", port=ARENA_PORT, debug=False, use_reloader=False, threaded=True)
