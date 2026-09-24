@@ -180,18 +180,7 @@ def _post_embed(embed: dict):
     if not DISCORD_LOG_WEBHOOK:
         return
     try:
-        response = requests.post(
-    DISCORD_LOG_WEBHOOK,
-    json={"embeds": [embed]},
-    timeout=6,
-)
-
-print(
-    f"[discord-log] status={response.status_code} "
-    f"body={response.text[:500]}"
-)
-
-response.raise_for_status()
+        requests.post(DISCORD_LOG_WEBHOOK, json={"embeds": [embed]}, timeout=6)
     except Exception as e:
         print(f"[discord-log] {type(e).__name__}: {e}")
 
