@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # ============================================================
-#  BLZ ARENA v8.5
+#  BLZ ARENA v8.6
 #  - Online games: Tic-Tac-Toe only (Mines Duel removed)
 #  - Blackjack Online removed (solo still works)
 #  - Discord webhook logging: async, deduplicated, non-blocking
-#    * flush=True on all [discord-log] prints (fixes Gunicorn
-#      block-buffering that hid events in production logs)
-#    * verbose trace at every stage (queue → worker → post)
-#    * _post_embed prints status_code + first 500 chars of body
-#    * flipcoin + slot use real DB play_id for dedup
-#    * queue-full is logged instead of silently swallowed
+#    * Gunicorn-safe worker: queue + thread are created lazily
+#      inside the request-handling worker process (after fork),
+#      not at module import time.
+#    * Detects pid mismatch (fork) and re-initializes queue+thread.
+#    * All [discord-log] prints carry pid= for traceability.
+#    * Every stage logged: queued → enqueue → queue put →
+#      worker got → POST → status=<code> body=<500 chars>.
+#    * flipcoin + slot use real DB play_id for dedup.
 #  - Solo result logging on every real game finalization
 #  - All server-authoritative
 # ============================================================
@@ -50,7 +52,7 @@ DISCORD_LOG_WEBHOOK   = os.getenv("DISCORD_LOG_WEBHOOK", "").strip()
 DISCORD_LOG_CHANNEL   = os.getenv("DISCORD_LOG_CHANNEL_ID", "1552768519270305902")
 
 def _stable_secret():
-    return hashlib.sha256((DATABASE_URL + "::blz-arena::v8.5").encode()).hexdigest()
+    return hashlib.sha256((DATABASE_URL + "::blz-arena::v8.6").encode()).hexdigest()
 
 FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY") or _stable_secret()
 ARENA_PORT = int(os.getenv("ARENA_PORT", "8100"))
@@ -61,7 +63,7 @@ STANDARD_BETS = [100, 200, 300, 400, 500, 1000]
 def valid_standard_bet(bet):
     return isinstance(bet, int) and bet in STANDARD_BETS
 
-print(f"[BLZ ARENA v8.5] Python {sys.version.split()[0]} | psycopg {psycopg.__version__}", flush=True)
+print(f"[BLZ ARENA v8.6] Python {sys.version.split()[0]} | psycopg {psycopg.__version__}", flush=True)
 print(f"[BLZ ARENA] discord-log={'ON' if DISCORD_LOG_WEBHOOK else 'OFF'}", flush=True)
 
 # ------------------------------------------------------------
@@ -183,9 +185,26 @@ def dname(uid):   return _duser(uid)[0]
 def davatar(uid): return _duser(uid)[1]
 
 # ------------------------------------------------------------
-#  DISCORD MATCH LOGGER  (async · non-blocking · deduplicated)
+#  DISCORD LOGGER — Gunicorn-safe lazy worker
+#  ------------------------------------------------------------------
+#  IMPORTANT: do NOT create the queue or the worker thread at module
+#  import time. Gunicorn (especially with --preload) imports the app
+#  module in the MASTER process and then forks. A thread started in
+#  the master does not survive fork, and a queue created in the master
+#  is a different object than the one used in the child. That is
+#  exactly the observed symptom: qsize grows in the child while the
+#  worker "never got" any item.
+#
+#  Fix: create the queue + worker lazily, inside the process that
+#  actually handles requests. Detect fork via os.getpid() and rebuild
+#  if the pid changed.
 # ------------------------------------------------------------
-_log_q: "_queue.Queue[dict]" = _queue.Queue(maxsize=500)
+_log_q = None
+_log_worker_thread = None
+_log_worker_pid = None
+_log_worker_started = False
+_log_worker_lock = threading.Lock()
+
 _log_sent: set = set()
 _log_sent_lock = threading.Lock()
 
@@ -195,41 +214,94 @@ def _post_embed(embed: dict):
         return
     title = embed.get("title", "?")
     try:
-        print(f"[discord-log] posting title={title!r}", flush=True)
+        print(f"[discord-log] POST pid={os.getpid()} title={title!r}", flush=True)
         response = requests.post(
             DISCORD_LOG_WEBHOOK,
             json={"embeds": [embed]},
             timeout=6,
         )
         body = (response.text or "")[:500]
-        print(f"[discord-log] status={response.status_code} body={body}", flush=True)
+        print(
+            f"[discord-log] status={response.status_code} body={body} pid={os.getpid()}",
+            flush=True,
+        )
         response.raise_for_status()
     except Exception as e:
-        print(f"[discord-log] {type(e).__name__}: {e}", flush=True)
+        print(
+            f"[discord-log] POST failed pid={os.getpid()} "
+            f"{type(e).__name__}: {e}",
+            flush=True,
+        )
 
-def _log_worker():
-    print("[discord-log] worker started", flush=True)
+def _log_worker(q):
+    """Consume embeds from the given queue. Runs as a daemon thread
+    in the request-handling Gunicorn worker process."""
+    print(
+        f"[discord-log] worker thread running pid={os.getpid()} "
+        f"thread={threading.current_thread().name}",
+        flush=True,
+    )
     while True:
         try:
-            embed = _log_q.get()
-            if embed is None:
-                print("[discord-log] worker received sentinel; exiting", flush=True)
-                return
-            title = embed.get("title", "?")
-            print(f"[discord-log] worker got title={title!r} qsize={_log_q.qsize()}", flush=True)
-            _post_embed(embed)
+            embed = q.get()
+            print(
+                f"[discord-log] worker got pid={os.getpid()} qsize={q.qsize()}",
+                flush=True,
+            )
+            try:
+                _post_embed(embed)
+            except Exception as e:
+                print(
+                    f"[discord-log-worker] {type(e).__name__}: {e} pid={os.getpid()}",
+                    flush=True,
+                )
+            finally:
+                try:
+                    q.task_done()
+                except Exception:
+                    pass
         except Exception as e:
-            print(f"[discord-log-worker] {type(e).__name__}: {e}", flush=True)
+            print(
+                f"[discord-log-worker] outer {type(e).__name__}: {e} pid={os.getpid()}",
+                flush=True,
+            )
 
-_log_worker_thread = threading.Thread(
-    target=_log_worker, daemon=True, name="blz-discord-log"
-)
-_log_worker_thread.start()
-print(
-    f"[discord-log] configured={'yes' if DISCORD_LOG_WEBHOOK else 'no'} "
-    f"worker_alive={_log_worker_thread.is_alive()}",
-    flush=True,
-)
+def _ensure_log_worker():
+    """Create the queue + worker thread once, in the current process.
+    Idempotent. Safe to call on every request. Detects fork via pid."""
+    global _log_q, _log_worker_thread, _log_worker_pid, _log_worker_started
+    if not DISCORD_LOG_WEBHOOK:
+        return
+    pid = os.getpid()
+    with _log_worker_lock:
+        # Already have a live worker bound to THIS process.
+        if (_log_worker_started
+                and _log_worker_thread is not None
+                and _log_worker_thread.is_alive()
+                and _log_worker_pid == pid
+                and _log_q is not None):
+            print(
+                f"[discord-log] worker_alive=True pid={pid} "
+                f"qsize={_log_q.qsize()}",
+                flush=True,
+            )
+            return
+        # Otherwise (first call in this process, or we forked) → rebuild.
+        _log_q = _queue.Queue(maxsize=500)
+        _log_worker_pid = pid
+        _log_worker_thread = threading.Thread(
+            target=_log_worker,
+            args=(_log_q,),
+            daemon=True,
+            name=f"blz-discord-log-{pid}",
+        )
+        _log_worker_thread.start()
+        _log_worker_started = True
+        print(
+            f"[discord-log] worker started pid={pid} "
+            f"thread={_log_worker_thread.name}",
+            flush=True,
+        )
 
 def _enqueue_embed(embed: dict, dedup_key: str = None):
     if not DISCORD_LOG_WEBHOOK:
@@ -244,10 +316,19 @@ def _enqueue_embed(embed: dict, dedup_key: str = None):
             if len(_log_sent) > 2000:
                 for k in list(_log_sent)[:500]:
                     _log_sent.discard(k)
+    # Make sure the worker exists in THIS process before we put.
+    _ensure_log_worker()
+    if _log_q is None:
+        print(f"[discord-log] enqueue failed: no queue key={dedup_key}", flush=True)
+        return
     print(f"[discord-log] enqueue key={dedup_key}", flush=True)
     try:
         _log_q.put_nowait(embed)
-        print(f"[discord-log] queue put key={dedup_key} qsize={_log_q.qsize()}", flush=True)
+        print(
+            f"[discord-log] queue put pid={os.getpid()} key={dedup_key} "
+            f"qsize={_log_q.qsize()}",
+            flush=True,
+        )
     except _queue.Full:
         print(f"[discord-log] queue full key={dedup_key}", flush=True)
 
@@ -352,6 +433,12 @@ def log_solo_result(uid: int, game: str, gid, bet: int, payout: int, extra: dict
         "color": color,
         "fields": fields,
     }, dedup_key=dedup_key)
+
+print(
+    f"[discord-log] configured={'yes' if DISCORD_LOG_WEBHOOK else 'no'} "
+    f"pid={os.getpid()}",
+    flush=True,
+)
 
 # ------------------------------------------------------------
 #  DB HELPERS
@@ -1061,7 +1148,7 @@ def lobby_start(code, uid):
     try:
         log_match_start(log_payload, log_players)
     except Exception as e:
-        print(f"[log_match_start] {type(e).__name__}: {e}", flush=True)
+        print(f"[log_match_start] {type(e).__name__}: {e} pid={os.getpid()}", flush=True)
     return mid, None
 
 def lobby_finish_round(code):
@@ -1153,7 +1240,7 @@ def xo_move(mid, uid, cell):
             if row: lobby_finish_round(row["code"])
         if log_payload:
             try: log_match_result(log_payload, log_players, log_outcome)
-            except Exception as e: print(f"[log_match_result] {type(e).__name__}: {e}", flush=True)
+            except Exception as e: print(f"[log_match_result] {type(e).__name__}: {e} pid={os.getpid()}", flush=True)
     return {"match": _match_public(m), "state": st}, None
 
 # ============================================================
@@ -1188,6 +1275,15 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=False,
     SESSION_COOKIE_NAME="blzarena", PERMANENT_SESSION_LIFETIME=timedelta(days=30),
     SESSION_REFRESH_EACH_REQUEST=True)
+
+# Ensure the Discord worker exists in THIS Gunicorn worker process
+# on the very first HTTP request. This runs after fork, in the
+# process that actually serves traffic, so the queue + thread are
+# guaranteed to be in the correct process.
+@app.before_request
+def _blz_ensure_discord_worker():
+    if DISCORD_LOG_WEBHOOK:
+        _ensure_log_worker()
 
 def current_uid(): return session.get("user_id")
 
