@@ -6,4 +6,4 @@ flask
 Pillow
 asyncpg
 gunicorn
-psycopg[binary]
+psycopg[binary,pool]
