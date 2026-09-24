@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # ============================================================
-#  BLZ ARENA v8.3
+#  BLZ ARENA v8.4
 #  - Online games: Tic-Tac-Toe only (Mines Duel removed)
 #  - Blackjack Online removed (solo still works)
 #  - Discord webhook logging: async, deduplicated, non-blocking
+#    * _post_embed now checks status_code and logs result
+#    * flipcoin + slot now use real DB play_id for dedup
+#    * queue-full is logged instead of silently swallowed
 #  - Solo result logging
 #  - All server-authoritative
 # ============================================================
@@ -37,7 +40,7 @@ DISCORD_LOG_WEBHOOK   = os.getenv("DISCORD_LOG_WEBHOOK", "").strip()
 DISCORD_LOG_CHANNEL   = os.getenv("DISCORD_LOG_CHANNEL_ID", "1552768519270305902")
 
 def _stable_secret():
-    return hashlib.sha256((DATABASE_URL + "::blz-arena::v8.3").encode()).hexdigest()
+    return hashlib.sha256((DATABASE_URL + "::blz-arena::v8.4").encode()).hexdigest()
 
 FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY") or _stable_secret()
 ARENA_PORT = int(os.getenv("ARENA_PORT", "8100"))
@@ -48,7 +51,7 @@ STANDARD_BETS = [100, 200, 300, 400, 500, 1000]
 def valid_standard_bet(bet):
     return isinstance(bet, int) and bet in STANDARD_BETS
 
-print(f"[BLZ ARENA v8.3] Python {sys.version.split()[0]} | psycopg {psycopg.__version__}")
+print(f"[BLZ ARENA v8.4] Python {sys.version.split()[0]} | psycopg {psycopg.__version__}")
 print(f"[BLZ ARENA] discord-log={'ON' if DISCORD_LOG_WEBHOOK else 'OFF'}")
 
 # ------------------------------------------------------------
@@ -170,7 +173,7 @@ def dname(uid):   return _duser(uid)[0]
 def davatar(uid): return _duser(uid)[1]
 
 # ------------------------------------------------------------
-#  DISCORD MATCH LOGGER  (async Â· non-blocking Â· deduplicated)
+#  DISCORD MATCH LOGGER  (async · non-blocking · deduplicated)
 # ------------------------------------------------------------
 _log_q: "_queue.Queue[dict]" = _queue.Queue(maxsize=500)
 _log_sent: set = set()
@@ -179,25 +182,20 @@ _log_sent_lock = threading.Lock()
 def _post_embed(embed: dict):
     if not DISCORD_LOG_WEBHOOK:
         return
-
     try:
         response = requests.post(
             DISCORD_LOG_WEBHOOK,
             json={"embeds": [embed]},
             timeout=6,
         )
-
-        print(
-            f"[discord-log] status={response.status_code} "
-            f"body={response.text[:500]}"
-        )
-
+        body = (response.text or "")[:200]
+        print(f"[discord-log] status={response.status_code} body={body}")
         response.raise_for_status()
-
     except Exception as e:
         print(f"[discord-log] {type(e).__name__}: {e}")
 
 def _log_worker():
+    print("[discord-log] worker started")
     while True:
         try:
             embed = _log_q.get()
@@ -223,25 +221,25 @@ def _enqueue_embed(embed: dict, dedup_key: str = None):
     try:
         _log_q.put_nowait(embed)
     except _queue.Full:
-        pass
+        print(f"[discord-log] queue is full; dropping embed (dedup_key={dedup_key})")
 
 def _money_field(n) -> str:
     try:
-        return f"ðŸª™ **{int(n):,}**"
+        return f"🪙 **{int(n):,}**"
     except Exception:
-        return f"ðŸª™ **{n}**"
+        return f"🪙 **{n}**"
 
 def log_match_start(m: dict, player_ids: list):
     if not DISCORD_LOG_WEBHOOK: return
-    lines = [f"â€¢ **{dname(p)}** (`{p}`)" for p in player_ids]
+    lines = [f"• **{dname(p)}** (`{p}`)" for p in player_ids]
     embed = {
-        "title": f"ðŸŽ® Match Started â€” {m.get('game','?')}",
+        "title": f"🎮 Match Started — {m.get('game','?')}",
         "color": 0x4D7FFF,
         "fields": [
             {"name": "Match ID", "value": f"`{m.get('id')}`", "inline": True},
-            {"name": "Lobby",     "value": f"`{m.get('lobby_code') or 'â€”'}`", "inline": True},
+            {"name": "Lobby",     "value": f"`{m.get('lobby_code') or '—'}`", "inline": True},
             {"name": "Bet",       "value": _money_field(m.get("stake")), "inline": True},
-            {"name": "Players",   "value": "\n".join(lines) or "â€”", "inline": False},
+            {"name": "Players",   "value": "\n".join(lines) or "—", "inline": False},
             {"name": "Prize Pool","value": _money_field(m.get("prize")), "inline": True},
             {"name": "Fee",       "value": f"{m.get('fee_percent','?')}%", "inline": True},
             {"name": "Status",    "value": "`active`", "inline": True},
@@ -257,15 +255,15 @@ def log_match_result(m: dict, player_ids: list, outcome: str):
     prize  = int(m.get("prize") or 0)
 
     if outcome == "cancelled" or not winner:
-        result_line = "ðŸ¤ **Draw / Refund**"
+        result_line = "🤝 **Draw / Refund**"
         color = 0x9AA1AD
     else:
-        result_line = f"ðŸ† **{names.get(winner, winner)}** won"
+        result_line = f"🏆 **{names.get(winner, winner)}** won"
         color = 0x3ECF8E
 
     fields = [
         {"name": "Match ID", "value": f"`{m.get('id')}`", "inline": True},
-        {"name": "Lobby",    "value": f"`{m.get('lobby_code') or 'â€”'}`", "inline": True},
+        {"name": "Lobby",    "value": f"`{m.get('lobby_code') or '—'}`", "inline": True},
         {"name": "Bet",      "value": _money_field(stake), "inline": True},
         {"name": "Result",   "value": result_line, "inline": False},
     ]
@@ -274,20 +272,20 @@ def log_match_result(m: dict, player_ids: list, outcome: str):
         for p in player_ids:
             nm = names.get(p, p)
             if p == winner:
-                fields.append({"name": f"ðŸ… Winner â€” {nm}",
+                fields.append({"name": f"🏅 Winner — {nm}",
                                "value": f"Reward: {_money_field(prize)}", "inline": True})
             else:
-                fields.append({"name": f"ðŸ’€ Loser â€” {nm}",
+                fields.append({"name": f"💀 Loser — {nm}",
                                "value": f"Loss: {_money_field(-stake)}", "inline": True})
     else:
         for p in player_ids:
-            fields.append({"name": f"â†©ï¸ Refund â€” {names.get(p,p)}",
+            fields.append({"name": f"↩️ Refund — {names.get(p,p)}",
                            "value": _money_field(stake), "inline": True})
 
     fields.append({"name": "Status", "value": f"`{outcome}`", "inline": True})
 
     _enqueue_embed({
-        "title": f"ðŸ Game Result â€” {m.get('game','?')}",
+        "title": f"🏁 Game Result — {m.get('game','?')}",
         "color": color,
         "fields": fields,
     }, dedup_key=f"result:{m.get('id')}")
@@ -302,13 +300,13 @@ def log_solo_result(uid: int, game: str, gid, bet: int, payout: int, extra: dict
         {"name": "Session","value": f"`{gid}`", "inline": True},
         {"name": "Bet",    "value": _money_field(bet), "inline": True},
         {"name": "Payout", "value": _money_field(payout), "inline": True},
-        {"name": "Net",    "value": ("+" if net>=0 else "") + f"ðŸª™ **{net:,}**", "inline": True},
+        {"name": "Net",    "value": ("+" if net>=0 else "") + f"🪙 **{net:,}**", "inline": True},
     ]
     if extra:
         for k, v in extra.items():
             fields.append({"name": str(k), "value": str(v), "inline": True})
     _enqueue_embed({
-        "title": f"ðŸŽ¯ Solo Result â€” {game}",
+        "title": f"🎯 Solo Result — {game}",
         "color": color,
         "fields": fields,
     }, dedup_key=f"solo:{game}:{gid}")
@@ -339,7 +337,7 @@ def _lock_balance(c, uid):
 # ============================================================
 #  SOLO: BLACKJACK
 # ============================================================
-BJ_SUITS = ["â™ ","â™¥","â™¦","â™£"]
+BJ_SUITS = ["♠","♥","♦","♣"]
 BJ_RANKS = {"A":11,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9,"10":10,"J":10,"Q":10,"K":10}
 
 def bj_new_deck():
@@ -457,6 +455,7 @@ FC_WIN_PROB = 0.48; FC_PAYOUT_MULT = 2.0
 def flip_coin(uid, bet, side):
     if side not in ("heads", "tails"): return None, "Invalid side"
     if not valid_standard_bet(bet): return None, f"Bet must be one of {STANDARD_BETS}"
+    play_id = None
     with _pool.connection() as c:
         with c.transaction():
             u = _lock_balance(c, uid)
@@ -467,11 +466,12 @@ def flip_coin(uid, bet, side):
             result = side if won else ("tails" if side == "heads" else "heads")
             payout = int(bet*FC_PAYOUT_MULT) if won else 0
             if payout: c.execute("UPDATE users SET balance = balance + %s WHERE user_id=%s",(payout,uid))
-            c.execute("""INSERT INTO arena_casino_plays (user_id, game, bet, payout, result_json)
-                VALUES (%s,'flipcoin',%s,%s,%s)""",
+            cur = c.execute("""INSERT INTO arena_casino_plays (user_id, game, bet, payout, result_json)
+                VALUES (%s,'flipcoin',%s,%s,%s) RETURNING id""",
                 (uid, bet, payout, json.dumps({"side":side,"result":result,"won":won})))
-    db_log(uid, "FC_PLAY", f"bet={bet} side={side} won={won}")
-    log_solo_result(uid, "flipcoin", "-", bet, payout,
+            play_id = cur.fetchone()["id"]
+    db_log(uid, "FC_PLAY", f"id={play_id} bet={bet} side={side} won={won}")
+    log_solo_result(uid, "flipcoin", play_id, bet, payout,
                     {"Side": side, "Result": result, "Won": won})
     u = db_user(uid)
     return {"side":side,"result":result,"won":won,"payout":payout,
@@ -524,7 +524,6 @@ def mines_reveal(uid, gid, cell):
     try: cell = int(cell)
     except Exception: return None, "Invalid cell"
     if not (0 <= cell < MINES_TILES): return None, "Cell out of range"
-    busted = False
     final = None
     with _pool.connection() as c:
         with c.transaction():
@@ -536,7 +535,6 @@ def mines_reveal(uid, gid, cell):
             if cell in st["revealed"]: return None, "Cell already revealed"
             if cell in st["bombs"]:
                 st["phase"]="done"; st["bombs_hit"]=cell; st["payout"]=0
-                busted = True
                 c.execute("""UPDATE arena_solo_games SET state_json=%s, status='finished',
                     payout=0, finished_at=NOW() WHERE id=%s""", (json.dumps(st), gid))
                 final = {"bet": st["bet"], "payout": 0,
@@ -790,7 +788,7 @@ SLOT_OUTCOMES = [
     (60,  2.0,   "three_low"), (35,  3.0,   "three_mid"), (20,  5.0,   "three_high"),
     (10,  10.0,  "three_prem"), (3,   25.0,  "three_diamond"), (2,   100.0, "jackpot"),
 ]
-SLOT_SYMBOLS = ["ðŸ’","ðŸ‹","ðŸ””","ðŸ’Ž","7ï¸âƒ£","ðŸŽ°"]
+SLOT_SYMBOLS = ["🍒","🍋","🔔","💎","7️⃣","🎰"]
 
 def _slot_pick(style):
     rng = _rng()
@@ -800,22 +798,23 @@ def _slot_pick(style):
             reels = [rng.choice(pool) for _ in range(3)]
             if not (reels[0]==reels[1]==reels[2]): return reels
     if style == "two_low":
-        s = rng.choice(["ðŸ’","ðŸ‹"]); other = rng.choice([x for x in SLOT_SYMBOLS if x != s])
+        s = rng.choice(["🍒","🍋"]); other = rng.choice([x for x in SLOT_SYMBOLS if x != s])
         reels = [s,s,other]; rng.shuffle(reels); return reels
     if style == "two_mid":
-        s = rng.choice(["ðŸ””","ðŸ’Ž"]); other = rng.choice([x for x in SLOT_SYMBOLS if x != s])
+        s = rng.choice(["🔔","💎"]); other = rng.choice([x for x in SLOT_SYMBOLS if x != s])
         reels = [s,s,other]; rng.shuffle(reels); return reels
-    if style == "three_low":  return ["ðŸ’","ðŸ’","ðŸ’"]
-    if style == "three_mid":  return ["ðŸ‹","ðŸ‹","ðŸ‹"]
-    if style == "three_high": return ["ðŸ””","ðŸ””","ðŸ””"]
-    if style == "three_prem": return ["ðŸ’Ž","ðŸ’Ž","ðŸ’Ž"]
-    if style == "three_diamond": return ["7ï¸âƒ£","7ï¸âƒ£","7ï¸âƒ£"]
-    if style == "jackpot": return ["ðŸŽ°","ðŸŽ°","ðŸŽ°"]
+    if style == "three_low":  return ["🍒","🍒","🍒"]
+    if style == "three_mid":  return ["🍋","🍋","🍋"]
+    if style == "three_high": return ["🔔","🔔","🔔"]
+    if style == "three_prem": return ["💎","💎","💎"]
+    if style == "three_diamond": return ["7️⃣","7️⃣","7️⃣"]
+    if style == "jackpot": return ["🎰","🎰","🎰"]
     return [rng.choice(SLOT_SYMBOLS) for _ in range(3)]
 
 def slot_spin(uid, bet):
     if not (SLOT_MIN_BET <= bet <= SLOT_MAX_BET):
         return None, f"Bet must be {SLOT_MIN_BET}..{SLOT_MAX_BET}"
+    play_id = None
     with _pool.connection() as c:
         with c.transaction():
             u = _lock_balance(c, uid)
@@ -831,25 +830,26 @@ def slot_spin(uid, bet):
             reels = _slot_pick(style)
             payout = int(bet*mult)
             if payout: c.execute("UPDATE users SET balance = balance + %s WHERE user_id=%s",(payout,uid))
-            c.execute("""INSERT INTO arena_casino_plays (user_id, game, bet, payout, result_json)
-                VALUES (%s,'slot',%s,%s,%s)""",
+            cur = c.execute("""INSERT INTO arena_casino_plays (user_id, game, bet, payout, result_json)
+                VALUES (%s,'slot',%s,%s,%s) RETURNING id""",
                 (uid, bet, payout, json.dumps({"reels":reels,"mult":mult})))
-    db_log(uid, "SLOT_SPIN", f"bet={bet} mult={mult}")
-    log_solo_result(uid, "slot", "-", bet, payout,
+            play_id = cur.fetchone()["id"]
+    db_log(uid, "SLOT_SPIN", f"id={play_id} bet={bet} mult={mult}")
+    log_solo_result(uid, "slot", play_id, bet, payout,
                     {"Reels": " ".join(reels), "Multiplier": mult})
     u = db_user(uid)
     return {"reels":reels,"multiplier":mult,"bet":bet,"payout":payout,
             "balance": u["balance"] if u else 0}, None
 
 # ============================================================
-#  ONLINE GAMES â€” only XO remains
+#  ONLINE GAMES — only XO remains
 # ============================================================
 ONLINE_GAMES = {
     "xo": {
-        "name_en":"Tic-Tac-Toe","name_ar":"Ø¥ÙƒØ³-Ø£Ùˆ","icon":"âŽ",
+        "name_en":"Tic-Tac-Toe","name_ar":"إكس-أو","icon":"❎",
         "min_stake":100,"max_stake":1000,"players":2,
-        "desc_en":"Classic 3Ã—3 duel.",
-        "desc_ar":"Ù…Ø¨Ø§Ø±Ø²Ø© 3Ã—3 Ø§Ù„ÙƒÙ„Ø§Ø³ÙŠÙƒÙŠØ©."
+        "desc_en":"Classic 3×3 duel.",
+        "desc_ar":"مبارزة 3×3 الكلاسيكية."
     },
 }
 
@@ -1226,18 +1226,18 @@ def api_games():
     return jsonify({
         "standard_bets": STANDARD_BETS,
         "solo": [
-            {"id":"blackjack","icon":"ðŸƒ","name_en":"Blackjack","name_ar":"Ø¨Ù„Ø§Ùƒ Ø¬Ø§Ùƒ",
-             "desc_en":"Beat the dealer to 21.","desc_ar":"Ø§Ù‡Ø²Ù… Ø§Ù„Ù…ÙˆØ²Ø¹ Ù„Ù„ÙˆØµÙˆÙ„ Ø¥Ù„Ù‰ 21.","bets":STANDARD_BETS},
-            {"id":"flipcoin","icon":"ðŸª™","name_en":"Flip Coin","name_ar":"Ù‚Ù„Ø¨ Ø§Ù„Ø¹Ù…Ù„Ø©",
-             "desc_en":"Call it in the air.","desc_ar":"Ø®Ù…Ù‘Ù† Ø§Ù„ÙˆØ¬Ù‡.","bets":STANDARD_BETS},
-            {"id":"mines","icon":"ðŸ’£","name_en":"Mines","name_ar":"Ø§Ù„Ø£Ù„ØºØ§Ù…",
-             "desc_en":"Reveal safe tiles, cash out.","desc_ar":"Ø§ÙƒØ´Ù Ø§Ù„Ù…Ø±Ø¨Ø¹Ø§Øª Ø§Ù„Ø¢Ù…Ù†Ø© ÙˆØ§Ù†Ø³Ø­Ø¨.","bets":STANDARD_BETS},
-            {"id":"memory","icon":"ðŸ§ ","name_en":"Memory Grid","name_ar":"Ø´Ø¨ÙƒØ© Ø§Ù„Ø°Ø§ÙƒØ±Ø©",
-             "desc_en":"5 rounds. Higher bet = harder.","desc_ar":"5 Ø¬ÙˆÙ„Ø§Øª. Ø±Ù‡Ø§Ù† Ø£Ø¹Ù„Ù‰ = Ø£ØµØ¹Ø¨.","bets":STANDARD_BETS},
-            {"id":"snake","icon":"ðŸ","name_en":"Snake Challenge","name_ar":"ØªØ­Ø¯ÙŠ Ø§Ù„Ø£ÙØ¹Ù‰",
-             "desc_en":"30 seconds. Collect. Avoid walls.","desc_ar":"30 Ø«Ø§Ù†ÙŠØ©. Ø§Ø¬Ù…Ø¹. ØªØ¬Ù†Ø¨ Ø§Ù„Ø¬Ø¯Ø±Ø§Ù†.","bets":STANDARD_BETS},
-            {"id":"aimrush","icon":"ðŸŽ¯","name_en":"Aim Rush","name_ar":"ØªØµÙˆÙŠØ¨ Ø³Ø±ÙŠØ¹",
-             "desc_en":"Hit green. Avoid red.","desc_ar":"Ø§ØµØ¨ Ø§Ù„Ø£Ø®Ø¶Ø±. ØªØ¬Ù†Ø¨ Ø§Ù„Ø£Ø­Ù…Ø±.","bets":STANDARD_BETS},
+            {"id":"blackjack","icon":"🃏","name_en":"Blackjack","name_ar":"بلاك جاك",
+             "desc_en":"Beat the dealer to 21.","desc_ar":"اهزم الموزع للوصول إلى 21.","bets":STANDARD_BETS},
+            {"id":"flipcoin","icon":"🪙","name_en":"Flip Coin","name_ar":"قلب العملة",
+             "desc_en":"Call it in the air.","desc_ar":"خمّن الوجه.","bets":STANDARD_BETS},
+            {"id":"mines","icon":"💣","name_en":"Mines","name_ar":"الألغام",
+             "desc_en":"Reveal safe tiles, cash out.","desc_ar":"اكشف المربعات الآمنة وانسحب.","bets":STANDARD_BETS},
+            {"id":"memory","icon":"🧠","name_en":"Memory Grid","name_ar":"شبكة الذاكرة",
+             "desc_en":"5 rounds. Higher bet = harder.","desc_ar":"5 جولات. رهان أعلى = أصعب.","bets":STANDARD_BETS},
+            {"id":"snake","icon":"🐍","name_en":"Snake Challenge","name_ar":"تحدي الأفعى",
+             "desc_en":"30 seconds. Collect. Avoid walls.","desc_ar":"30 ثانية. اجمع. تجنب الجدران.","bets":STANDARD_BETS},
+            {"id":"aimrush","icon":"🎯","name_en":"Aim Rush","name_ar":"تصويب سريع",
+             "desc_en":"Hit green. Avoid red.","desc_ar":"اصب الأخضر. تجنب الأحمر.","bets":STANDARD_BETS},
         ],
         "online": [
             {"id":k, **{"icon":v["icon"],"name_en":v["name_en"],"name_ar":v["name_ar"],
@@ -1246,8 +1246,8 @@ def api_games():
             for k,v in ONLINE_GAMES.items()
         ],
         "casino": [
-            {"id":"slot","icon":"ðŸŽ°","name_en":"Slot Machine","name_ar":"Ù…Ø§ÙƒÙŠÙ†Ø© Ø§Ù„Ø­Ø¸",
-             "desc_en":"Spin the reels.","desc_ar":"Ø£Ø¯Ø± Ø§Ù„Ø¨ÙƒØ±Ø§Øª.",
+            {"id":"slot","icon":"🎰","name_en":"Slot Machine","name_ar":"ماكينة الحظ",
+             "desc_en":"Spin the reels.","desc_ar":"أدر البكرات.",
              "min_bet":SLOT_MIN_BET,"max_bet":SLOT_MAX_BET},
         ],
         "fee_percent": ARENA_FEE_PERCENT,
