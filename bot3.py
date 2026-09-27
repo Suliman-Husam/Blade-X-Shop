@@ -1,16 +1,14 @@
 # ==========================================
-# bot3.py – Production Fixes (Round 8)
+# bot3.py – Production Fixes (Round 9)
 # ------------------------------------------------------------
-# Round 7 preserved + Round 8 additions:
-#   ⑧-1 Shield / Advanced Shield consume correctly on Troll & Flash:
-#         - Normal Shield → fully consumed (0 left)
-#         - Advanced Shield → exactly ONE charge consumed
-#   ⑧-2 The Smuggler: !smuggle-buy / !smuggle-sell replaced with /buy /sell
-#   ⑧-3 Slash item options use one authoritative catalogue
-#   ⑧-4 Smuggler transaction messages delivered via THE_SMUGGLER_WEBHOOK_URL
-#         (env var — never hardcoded), auto-deleted after 120s
-#   ⑧-5 Playful / sarcastic Smuggler tone
-#   ⑧-6 Only Smuggler transaction messages use the webhook
+# Round 8 preserved + Round 9 additions:
+#   ⑨-1 Gameplay targeting is now hierarchy-agnostic:
+#         - Joker Troll re-lock (on_member_update) also applies to our
+#           own bot account, so high-rank/bot targets remain trolled.
+#         - No pre-check in gameplay items rejects targets based on
+#           guild_permissions / top_role / bot status / server owner.
+#         - Administrative/moderation commands still enforce their
+#           real Discord permissions (unchanged).
 # ==========================================
 
 import discord
@@ -555,7 +553,7 @@ ROLE_JOKER_ID = 1515445676975067297
 GHOST_TARGET_CHANNEL_ID = 1257909845382664212
 
 # ==========================================
-# Round 8: Smuggler item catalogue (single source of truth)
+# Smuggler item catalogue (single source of truth)
 # ------------------------------------------------------------
 # These map the human-facing item key (used by the existing Smuggler logic)
 # to the internal price key + inventory column. The same catalogue drives
@@ -1144,7 +1142,7 @@ def clear_user_ephemeral(user_id):
 
 
 # ==========================================
-# Round 8: Smuggler webhook delivery + auto-delete (120s)
+# Smuggler webhook delivery + auto-delete (120s)
 # ------------------------------------------------------------
 # The webhook URL is read from the environment variable
 # THE_SMUGGLER_WEBHOOK_URL. It is NEVER hardcoded, logged, or echoed back.
@@ -3447,8 +3445,8 @@ async def apply_flash(interaction: discord.Interaction, target: discord.Member):
             shield_used = False
             shield_type = None
             if row:
-                # Round 8: Advanced Shield consumes exactly ONE charge (was 2 → 1).
-                # Normal Shield consumes exactly ONE charge (fully consumed when 1).
+                # Advanced Shield consumes exactly ONE charge (2 → 1).
+                # Normal Shield consumes exactly ONE charge (1 → 0).
                 adv_shield = row['advanced_shield_count'] if 'advanced_shield_count' in row else 0
                 if adv_shield > 0:
                     await conn.execute(
@@ -6333,7 +6331,14 @@ async def on_voice_state_update(member, before, after):
 
 @BOT.event
 async def on_member_update(before, after):
-    if before.bot:
+    # Round 9: allow the re-lock to also apply to our own bot account, so
+    # gameplay nick changes (e.g. Joker Troll) targeting the bot remain
+    # enforced while the troll is active. Other bots are skipped.
+    try:
+        _bot_id = BOT.user.id if BOT.user else 0
+    except Exception:
+        _bot_id = 0
+    if before.bot and before.id != _bot_id:
         return
     if before.timed_out_until is None and after.timed_out_until is not None:
         await async_update_balance(after.id, -100, "timeout penalty")
@@ -6658,7 +6663,10 @@ async def set_item_price_async(item_name: str, new_price: int):
 
 async def perform_joker_troll(actor, member, new_funny_name: str, reply):
     """
-    Round 8: Joker can target admins, and shield consumption is handled explicitly:
+    Round 9: Joker can target admins/bots/highest-ranked members. Gameplay
+    targeting is intentionally hierarchy-agnostic — no pre-check rejects a
+    target based on guild_permissions / top_role / bot status / server
+    ownership. Shield consumption is handled explicitly:
       - Advanced Shield: exactly ONE charge is consumed, one remains (if 2).
       - Normal Shield:   the shield is consumed (0 remaining when starting at 1).
     """
@@ -6709,8 +6717,8 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
         shield_count = row['shield_count'] if row else 0
         adv_shield = row['advanced_shield_count'] if row and 'advanced_shield_count' in row else 0
 
-        # Round 8: Shield consumption on troll — Advanced Shield loses exactly
-        # ONE charge; Normal Shield is fully consumed (its single charge).
+        # Shield consumption on troll — Advanced Shield loses exactly
+        # ONE charge (2 → 1); Normal Shield is fully consumed (1 → 0).
         if adv_shield > 0:
             await conn.execute(
                 "UPDATE users SET advanced_shield_count = GREATEST(0, advanced_shield_count - 1) WHERE user_id = $1",
@@ -6738,6 +6746,9 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
         try:
             await member.edit(nick=troll_nick, reason="Trolled by The Joker!")
         except discord.Forbidden:
+            # This is a Discord API constraint (role hierarchy) — the game
+            # still allowed the targeting. Surface the outcome to the user
+            # without rejecting the target.
             await reply(
                 "❌ فشل تغيير الاسم! رتبة البوت أقل من رتبة العضو المستهدف.\n"
                 "❌ Failed to change nickname! The bot's role is lower than the target's."
@@ -6841,7 +6852,7 @@ async def trade_cmd(ctx, member: discord.Member, item_name: str, amount: int = 1
 
 
 # ==========================================
-# Round 8: The Smuggler — slash commands /buy /sell
+# The Smuggler — slash commands /buy /sell
 # ------------------------------------------------------------
 # Replaces the legacy prefix commands with slash commands, keeping the
 # exact same business rules. All transaction feedback is delivered via
@@ -9350,14 +9361,14 @@ async def on_ready():
                     await asyncio.sleep(retry_delay * attempt)
 
     print(
-        "------ System Engines Active v10.1 (PostgreSQL, Async, Bilingual UI, "
+        "------ System Engines Active v10.2 (PostgreSQL, Async, Bilingual UI, "
         "Persistent Hub, Discount Engine, Guild-Only Admin Slash Commands, "
         "No-BLZ Text+Voice Zones, Shop-Ban Scope, Time Freeze = Coins-Only, "
         "Feedback Button + Avatar, Joker Original-Name Restore, "
         "Purchase Confirmation Auto-Delete, Trade BLZ Amount Validation, "
         "Channel Earning Overrides, Take-BLZ/Take-Item, Flashbang Pause, "
         "Arrow Reflect Persistent Announcement + Dual DM, Reaction Exploit Fix, "
-        "Uncle Samson Fix, Admin-Targetable Gameplay, "
+        "Uncle Samson Fix, Admin/Bot-Targetable Gameplay (hierarchy-agnostic), "
         "Smuggler Slash /buy /sell + Webhook (env-configured) + 120s auto-delete, "
         "Shield / Advanced Shield consume correctly on Troll & Flash) ------\n"
     )
