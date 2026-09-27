@@ -1,17 +1,12 @@
 # ==========================================
-# bot3.py – Production Fixes (Round 6)
+# bot3.py – Production Fixes (Round 7)
 # ------------------------------------------------------------
-# Round 5 preserved + Round 6 additions:
-#   ㉙ Channel-specific earning rates
-#       (/set-earning-rates-channels, /rm-earning-rates-channels,
-#        /earning-rates-channels)
-#   ㉚ /take-blz and /take-item admin commands with DM notifications
-#   ㉛ Flashbang timer pauses while target is out of voice; resumes on rejoin
-#   ㉜ All reaction-based Daily Tasks removed (ids 11,12,13)
-#   ㉝ Reaction reward exploit fixed (persistent idempotency table)
-#   ㉞ Uncle Samson question embed stays until decision is made
-#   ㉟ New item: Arrow Reflect (shop + inventory + Lucky Arrow reflection)
-#   ㊱ Duplicate global command sync removed from setup_hook
+# Round 6 preserved + Round 7 additions:
+#   ㊲ Arrow Reflect: persistent public announcement (no auto-delete)
+#       + DM notifications to both attacker and reflector
+#   ㊳ Explicit permission-friendly handling when Joker targets admins
+#   ㊴ Admin-targeting for gameplay items reaffirmed (no admin exclusion)
+#   ㊵ Verification: reaction-based daily tasks remain removed
 # ==========================================
 
 import discord
@@ -552,6 +547,7 @@ EMOJI_LUCKY_ARROW = "<:octicongoal16:1539240358658052156>"
 EMOJI_TIME_FREEZE = "<:mingcutesandglassfill:1539240356481077288>"
 EMOJI_ITEMS_MENU = "<:screwdriverwrenchsolid:1539388113930035221>"
 EMOJI_CALENDAR = "<:clocksolid:1540323750673907713>"
+EMOJI_MIRROR = "🪞"
 
 ROLE_SMUGGLER_ID = 1515442831202717706
 ROLE_KAMIKAZE_ID = 1515444835262140516
@@ -1853,6 +1849,52 @@ async def use_ticket_logic(interaction):
 # Lucky Arrow + Arrow Reflect
 # ==========================================
 
+async def send_arrow_reflect_notifications(attacker, reflector, steal_amount: int):
+    """
+    Send DM notifications to both players involved in an Arrow Reflect event.
+    Failures are logged but never raise (gameplay must complete normally).
+    """
+    # DM the attacker (whose arrow was reflected)
+    try:
+        atk_embed = discord.Embed(
+            title="🪞 انعكس سهمك! / Your Arrow Was Reflected!",
+            description=(
+                f"{reflector.mention} كان محمياً بـ 🪞 Arrow Reflect!\n"
+                f"انعكس سهمك عليك وتم خصم **{steal_amount} {COIN_EMOJI}** منك.\n\n"
+                f"{reflector.mention} was protected by 🪞 Arrow Reflect!\n"
+                f"Your arrow bounced back and cost you **{steal_amount} {COIN_EMOJI}**."
+            ),
+            color=discord.Color.purple(),
+        )
+        atk_embed.set_author(name=reflector.name, icon_url=getattr(reflector.display_avatar, 'url', None) or None)
+        atk_embed.set_footer(text="🪞 Arrow Reflect")
+        await attacker.send(embed=atk_embed)
+    except discord.Forbidden:
+        pass
+    except Exception as exc:
+        print(f"[ArrowReflect] Attacker DM failed for {getattr(attacker, 'id', '?')}: {exc}")
+
+    # DM the reflector (whose shield triggered)
+    try:
+        tgt_embed = discord.Embed(
+            title="🪞 انعكس السهم! / Arrow Reflected!",
+            description=(
+                f"درعك 🪞 Arrow Reflect صد سهم {attacker.mention}!\n"
+                f"انعكس السهم على المهاجم وحصلت على **{steal_amount} {COIN_EMOJI}**.\n\n"
+                f"Your 🪞 Arrow Reflect blocked {attacker.mention}'s arrow!\n"
+                f"The arrow bounced back and you gained **{steal_amount} {COIN_EMOJI}**."
+            ),
+            color=discord.Color.purple(),
+        )
+        tgt_embed.set_author(name=attacker.name, icon_url=getattr(attacker.display_avatar, 'url', None) or None)
+        tgt_embed.set_footer(text="🪞 Arrow Reflect")
+        await reflector.send(embed=tgt_embed)
+    except discord.Forbidden:
+        pass
+    except Exception as exc:
+        print(f"[ArrowReflect] Target DM failed for {getattr(reflector, 'id', '?')}: {exc}")
+
+
 async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Member):
     user = interaction.user
     shop_ban_reason = await async_is_shop_banned(user.id)
@@ -1871,7 +1913,7 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
             await interaction.followup.send(msg, ephemeral=True)
         return
 
-    # Round 6: Admin/Staff are now valid targets for items. Do NOT reject on admin perms.
+    # Round 6/7: Admin/Staff are valid targets for items. Do NOT reject on admin perms.
 
     econ_ban_user = await async_is_economy_banned(user.id)
     if econ_ban_user:
@@ -1916,7 +1958,7 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
                     await interaction.followup.send(msg, ephemeral=True)
                 return
 
-            # --- Round 6: Arrow Reflect check (one bounce maximum) ---
+            # --- Arrow Reflect check (one bounce maximum) ---
             reflect_row = await conn.fetchrow(
                 "SELECT arrow_reflect_count FROM users WHERE user_id = $1",
                 target.id,
@@ -1976,11 +2018,14 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
                     ),
                     color=discord.Color.purple(),
                 )
+                # Round 7: Persistent public announcement — no auto-delete.
                 if not interaction.response.is_done():
-                    m = await interaction.response.send_message(embed=embed)
+                    await interaction.response.send_message(embed=embed)
                 else:
-                    m = await interaction.followup.send(embed=embed, ephemeral=False)
-                asyncio.create_task(schedule_delete(m, 5))
+                    await interaction.followup.send(embed=embed, ephemeral=False)
+
+                # Round 7: DM both involved players (failures are safe).
+                await send_arrow_reflect_notifications(user, target, steal_amount)
                 # Single bounce — do NOT re-invoke Lucky Arrow on the attacker.
                 return
 
@@ -2133,8 +2178,10 @@ async def text_arrow(ctx, target: discord.Member):
                     ),
                     color=discord.Color.purple(),
                 )
-                m = await ctx.send(embed=embed)
-                asyncio.create_task(schedule_delete(m, 5))
+                # Round 7: Persistent public announcement — no auto-delete.
+                await ctx.send(embed=embed)
+                # Round 7: DM both involved players (failures are safe).
+                await send_arrow_reflect_notifications(user, target, steal_amount)
                 return
 
             steal_amount = random.randint(100, 500)
@@ -5122,7 +5169,7 @@ class ControlPanelView(discord.ui.View):
                 interaction.user.id,
             )
 
-        # Round 6: if the stored task is a removed reaction task, force regeneration.
+        # Round 6/7: if the stored task is a removed reaction task, force regeneration.
         stale_removed = row and row['task_id'] in (11, 12, 13)
 
         if not row or row['assigned_date'] != today or stale_removed:
@@ -5232,7 +5279,7 @@ class ControlPanelView(discord.ui.View):
 
 
 # ==========================================
-# Daily Tasks helpers (Round 6: reaction tasks removed)
+# Daily Tasks helpers (Round 6/7: reaction tasks removed)
 # ==========================================
 
 def get_task_name(task_id):
@@ -5305,7 +5352,7 @@ def get_task_description_en(task_id):
 
 
 def generate_task_requirements(task_id):
-    # Round 6: reaction tasks (11, 12, 13) permanently removed.
+    # Round 6/7: reaction tasks (11, 12, 13) permanently removed.
     if task_id in (11, 12, 13):
         task_id = random.choice([1, 2, 6, 9, 14, 17, 18, 19, 20])
 
@@ -5351,7 +5398,7 @@ async def update_daily_task_progress(user_id, task_type, increment=1):
                 if not row or row['completed'] or row['rewarded']:
                     return False
                 task_id = row['task_id']
-                # Round 6: "reaction" removed from the mapping.
+                # Round 6/7: "reaction" is NOT part of this mapping (removed).
                 task_type_map = {
                     "message": [1, 2, 3, 4, 5],
                     "media": [6, 7, 8],
@@ -6139,7 +6186,9 @@ async def on_reaction_add(reaction, user):
         reward = reward * multiplier
         await async_update_balance(user.id, reward, "reaction reward")
 
-    # Round 6: no more "reaction" daily task progression.
+    # Round 6/7: no more "reaction" daily task progression.
+    # Reaction events still grant economy rewards — only daily-task progression
+    # for reaction-type tasks has been removed (see task_id 11/12/13 removal).
 
 
 @BOT.event
@@ -6716,6 +6765,14 @@ async def set_item_price_async(item_name: str, new_price: int):
 
 
 async def perform_joker_troll(actor, member, new_funny_name: str, reply):
+    """
+    Round 7: Joker role can target administrators as well as regular members.
+    No administrator exclusion exists on this path — the Joker role check
+    (ROLE_JOKER_ID) is the sole authority gate. If the bot lacks role
+    hierarchy over the target (e.g., an admin with a higher role than the
+    bot), Discord's own permission system will reject the rename and we
+    surface a clear error message without crashing.
+    """
     shop_ban_reason = await async_is_shop_banned(actor.id)
     if shop_ban_reason:
         await reply(
@@ -6771,7 +6828,22 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
         original_nick = member.nick
         expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=4)
         try:
+            # Round 7: Joker can target admins. If the bot lacks role hierarchy
+            # over the target (Discord permission), the edit raises Forbidden and
+            # we surface a clear error without consuming a troll attempt.
             await member.edit(nick=troll_nick, reason="Trolled by The Joker!")
+        except discord.Forbidden:
+            await reply(
+                "❌ فشل تغيير الاسم! رتبة البوت أقل من رتبة العضو المستهدف.\n"
+                "❌ Failed to change nickname! The bot's role is lower than the target's."
+            )
+            return
+        except Exception as e:
+            await reply("❌ فشل تغيير الاسم!\n❌ Failed to change nickname!")
+            print(f"[ERROR] Nickname edit failed: {e}")
+            return
+
+        try:
             await conn.execute(
                 """
                 INSERT INTO joker_targets (user_id, guild_id, trolled_name, expire_time, original_name)
@@ -9222,13 +9294,14 @@ async def on_ready():
                     await asyncio.sleep(retry_delay * attempt)
 
     print(
-        "------ System Engines Active v9.9 (PostgreSQL, Async, Bilingual UI, "
+        "------ System Engines Active v10.0 (PostgreSQL, Async, Bilingual UI, "
         "Persistent Hub, Discount Engine, Guild-Only Admin Slash Commands, "
         "No-BLZ Text+Voice Zones, Shop-Ban Scope, Time Freeze = Coins-Only, "
         "Feedback Button + Avatar, Joker Original-Name Restore, "
         "Purchase Confirmation Auto-Delete, Trade BLZ Amount Validation, "
         "Channel Earning Overrides, Take-BLZ/Take-Item, Flashbang Pause, "
-        "Arrow Reflect, Reaction Exploit Fix, Uncle Samson Fix) ------"
+        "Arrow Reflect Persistent Announcement + Dual DM, Reaction Exploit Fix, "
+        "Uncle Samson Fix, Admin-Targetable Gameplay) ------"
     )
 
 
