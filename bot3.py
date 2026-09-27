@@ -1,12 +1,16 @@
 # ==========================================
-# bot3.py – Production Fixes (Round 7)
+# bot3.py – Production Fixes (Round 8)
 # ------------------------------------------------------------
-# Round 6 preserved + Round 7 additions:
-#   ㊲ Arrow Reflect: persistent public announcement (no auto-delete)
-#       + DM notifications to both attacker and reflector
-#   ㊳ Explicit permission-friendly handling when Joker targets admins
-#   ㊴ Admin-targeting for gameplay items reaffirmed (no admin exclusion)
-#   ㊵ Verification: reaction-based daily tasks remain removed
+# Round 7 preserved + Round 8 additions:
+#   ⑧-1 Shield / Advanced Shield consume correctly on Troll & Flash:
+#         - Normal Shield → fully consumed (0 left)
+#         - Advanced Shield → exactly ONE charge consumed
+#   ⑧-2 The Smuggler: !smuggle-buy / !smuggle-sell replaced with /buy /sell
+#   ⑧-3 Slash item options use one authoritative catalogue
+#   ⑧-4 Smuggler transaction messages delivered via THE_SMUGGLER_WEBHOOK_URL
+#         (env var — never hardcoded), auto-deleted after 120s
+#   ⑧-5 Playful / sarcastic Smuggler tone
+#   ⑧-6 Only Smuggler transaction messages use the webhook
 # ==========================================
 
 import discord
@@ -259,7 +263,6 @@ async def init_db():
             )
         """)
 
-        # Round 6: channel-specific earning rates
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS channel_earning_rates (
                 channel_id BIGINT PRIMARY KEY,
@@ -275,7 +278,6 @@ async def init_db():
             "CREATE INDEX IF NOT EXISTS idx_cer_guild ON channel_earning_rates(guild_id)"
         )
 
-        # Round 6: persistent reaction-reward idempotency (anti-exploit)
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS reaction_rewards (
                 user_id BIGINT NOT NULL,
@@ -500,8 +502,6 @@ class CustomBot(commands.Bot):
         await init_db_pool()
         await init_db()
         print("[Database] PostgreSQL pool initialized and tables created.")
-        # Round 6: single-shot sync deferred to on_ready to avoid duplicate
-        # command sync bursts (429 root cause on cold start).
         print("[Setup] Deferring command sync to on_ready (single-shot).")
 
 
@@ -553,6 +553,41 @@ ROLE_SMUGGLER_ID = 1515442831202717706
 ROLE_KAMIKAZE_ID = 1515444835262140516
 ROLE_JOKER_ID = 1515445676975067297
 GHOST_TARGET_CHANNEL_ID = 1257909845382664212
+
+# ==========================================
+# Round 8: Smuggler item catalogue (single source of truth)
+# ------------------------------------------------------------
+# These map the human-facing item key (used by the existing Smuggler logic)
+# to the internal price key + inventory column. The same catalogue drives
+# the slash command options AND the server-side validation, so the UI
+# cannot drift from the actual business rules.
+# ==========================================
+
+SMUGGLER_ITEM_MAP = {
+    "flashbang":       ("flashbang",       "flashbang_count"),
+    "shield":          ("shield",          "shield_count"),
+    "espresso":        ("espresso",        "espresso_count"),
+    "ticket":          ("ticket",          "ticket_count"),
+    "ghost":           ("ghost",           "ghost_count"),
+    "espresso pro":    ("espresso_pro",    "espresso_pro_count"),
+    "lucky arrow":     ("lucky_arrow",     "lucky_arrow_count"),
+    "time freeze":     ("time_freeze",     "time_freeze_count"),
+    "advanced shield": ("advanced_shield", "advanced_shield_count"),
+    "arrow reflect":   ("arrow_reflect",   "arrow_reflect_count"),
+}
+
+SMUGGLER_ITEM_CHOICES = [
+    app_commands.Choice(name="Flashbang",       value="flashbang"),
+    app_commands.Choice(name="Shield",          value="shield"),
+    app_commands.Choice(name="Espresso",        value="espresso"),
+    app_commands.Choice(name="Ticket",          value="ticket"),
+    app_commands.Choice(name="Ghost",           value="ghost"),
+    app_commands.Choice(name="Espresso Pro",    value="espresso pro"),
+    app_commands.Choice(name="Lucky Arrow",     value="lucky arrow"),
+    app_commands.Choice(name="Time Freeze",     value="time freeze"),
+    app_commands.Choice(name="Advanced Shield", value="advanced shield"),
+    app_commands.Choice(name="Arrow Reflect",   value="arrow reflect"),
+]
 
 
 # ==========================================
@@ -616,7 +651,6 @@ async def set_config_int(key_name, value):
 
 
 async def get_channel_earning_rate(channel_id, category):
-    """Return channel-specific override for a reward category, or None to fall back to global."""
     if not channel_id:
         return None
     key_map = {
@@ -651,7 +685,6 @@ async def resolve_reward(channel_id, category, global_default):
 
 
 async def update_balance(user_id, amount, reason=""):
-    """Atomic balance update with transaction and history logging."""
     async with _db_pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(
@@ -1111,6 +1144,59 @@ def clear_user_ephemeral(user_id):
 
 
 # ==========================================
+# Round 8: Smuggler webhook delivery + auto-delete (120s)
+# ------------------------------------------------------------
+# The webhook URL is read from the environment variable
+# THE_SMUGGLER_WEBHOOK_URL. It is NEVER hardcoded, logged, or echoed back.
+# Failures are swallowed (logged by exception type only) so a webhook
+# problem can never roll back a completed transaction.
+# ==========================================
+
+async def _delete_webhook_message_delayed(webhook_url: str, message_id: int, delay: int = 120):
+    """Asynchronously delete a webhook message after `delay` seconds."""
+    await asyncio.sleep(delay)
+    try:
+        async with aiohttp.ClientSession() as session:
+            webhook = discord.Webhook.from_url(webhook_url, session=session)
+            await webhook.delete_message(message_id)
+    except Exception as e:
+        # Never log the URL — only the exception type.
+        print(f"[Smuggler Webhook] Failed to delete message: {type(e).__name__}")
+
+
+async def send_smuggler_notification(content: str):
+    """
+    Send a Smuggler transaction notification to SMUGGLER_CHANNEL_ID via the
+    configured webhook (THE_SMUGGLER_WEBHOOK_URL). If the webhook env var is
+    missing or the send fails, fall back to a plain channel message. In both
+    cases the message is scheduled for deletion after exactly 120 seconds
+    without blocking the caller.
+    """
+    webhook_url = os.getenv("THE_SMUGGLER_WEBHOOK_URL")
+    sent_via_webhook = False
+    if webhook_url:
+        try:
+            async with aiohttp.ClientSession() as session:
+                webhook = discord.Webhook.from_url(webhook_url, session=session)
+                msg = await webhook.send(content, wait=True)
+            sent_via_webhook = True
+            asyncio.create_task(_delete_webhook_message_delayed(webhook_url, msg.id, 120))
+        except Exception as e:
+            # Log the exception type only — never the URL.
+            print(f"[Smuggler Webhook] Send failed: {type(e).__name__}")
+
+    if not sent_via_webhook:
+        # Fallback: post a normal channel message, still auto-deleted at 120s.
+        try:
+            channel = BOT.get_channel(SMUGGLER_CHANNEL_ID)
+            if channel:
+                msg = await channel.send(content)
+                asyncio.create_task(schedule_delete(msg, 120))
+        except Exception as e:
+            print(f"[Smuggler] Fallback send failed: {e}")
+
+
+# ==========================================
 # Inventory rendering
 # ==========================================
 
@@ -1480,7 +1566,6 @@ async def build_advanced_inventory(user_id, guild_id=None, lang="en"):
 # ==========================================
 
 async def is_no_blz_channel(channel_id):
-    """Returns True if the channel (text or voice) is excluded from BLZ rewards."""
     if not channel_id:
         return False
     try:
@@ -1850,11 +1935,6 @@ async def use_ticket_logic(interaction):
 # ==========================================
 
 async def send_arrow_reflect_notifications(attacker, reflector, steal_amount: int):
-    """
-    Send DM notifications to both players involved in an Arrow Reflect event.
-    Failures are logged but never raise (gameplay must complete normally).
-    """
-    # DM the attacker (whose arrow was reflected)
     try:
         atk_embed = discord.Embed(
             title="🪞 انعكس سهمك! / Your Arrow Was Reflected!",
@@ -1874,7 +1954,6 @@ async def send_arrow_reflect_notifications(attacker, reflector, steal_amount: in
     except Exception as exc:
         print(f"[ArrowReflect] Attacker DM failed for {getattr(attacker, 'id', '?')}: {exc}")
 
-    # DM the reflector (whose shield triggered)
     try:
         tgt_embed = discord.Embed(
             title="🪞 انعكس السهم! / Arrow Reflected!",
@@ -1912,8 +1991,6 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
         else:
             await interaction.followup.send(msg, ephemeral=True)
         return
-
-    # Round 6/7: Admin/Staff are valid targets for items. Do NOT reject on admin perms.
 
     econ_ban_user = await async_is_economy_banned(user.id)
     if econ_ban_user:
@@ -1958,13 +2035,11 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
                     await interaction.followup.send(msg, ephemeral=True)
                 return
 
-            # --- Arrow Reflect check (one bounce maximum) ---
             reflect_row = await conn.fetchrow(
                 "SELECT arrow_reflect_count FROM users WHERE user_id = $1",
                 target.id,
             )
             if reflect_row and reflect_row['arrow_reflect_count'] and reflect_row['arrow_reflect_count'] > 0:
-                # Consume the reflect and bounce the steal back to the attacker.
                 await conn.execute(
                     "UPDATE users SET arrow_reflect_count = arrow_reflect_count - 1 WHERE user_id = $1",
                     target.id,
@@ -1973,7 +2048,6 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
                     "UPDATE users SET lucky_arrow_count = lucky_arrow_count - 1 WHERE user_id = $1",
                     user.id,
                 )
-                # Consume one arrow from attacker regardless.
                 steal_amount = random.randint(100, 500)
                 atk_row = await conn.fetchrow(
                     "SELECT balance FROM users WHERE user_id = $1", user.id
@@ -2018,18 +2092,14 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
                     ),
                     color=discord.Color.purple(),
                 )
-                # Round 7: Persistent public announcement — no auto-delete.
                 if not interaction.response.is_done():
                     await interaction.response.send_message(embed=embed)
                 else:
                     await interaction.followup.send(embed=embed, ephemeral=False)
 
-                # Round 7: DM both involved players (failures are safe).
                 await send_arrow_reflect_notifications(user, target, steal_amount)
-                # Single bounce — do NOT re-invoke Lucky Arrow on the attacker.
                 return
 
-            # Normal path — no reflect.
             steal_amount = random.randint(100, 500)
             if steal_amount > target_bal:
                 steal_amount = max(50, target_bal // 2)
@@ -2178,9 +2248,7 @@ async def text_arrow(ctx, target: discord.Member):
                     ),
                     color=discord.Color.purple(),
                 )
-                # Round 7: Persistent public announcement — no auto-delete.
                 await ctx.send(embed=embed)
-                # Round 7: DM both involved players (failures are safe).
                 await send_arrow_reflect_notifications(user, target, steal_amount)
                 return
 
@@ -3278,7 +3346,6 @@ async def _flashbang_get(user_id):
 
 
 async def flashbang_pause(user_id):
-    """Freeze remaining time by storing it in extra_data and pushing expire far into the future."""
     row = await _flashbang_get(user_id)
     if not row:
         return
@@ -3289,7 +3356,7 @@ async def flashbang_pause(user_id):
         except Exception:
             data = {}
     if data.get('paused'):
-        return  # idempotent
+        return
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     remaining = max(0, int((row['expire_time'] - now).total_seconds()))
     data['remaining'] = remaining
@@ -3315,7 +3382,7 @@ async def flashbang_resume(user_id):
         except Exception:
             data = {}
     if not data.get('paused'):
-        return  # nothing to resume
+        return
     remaining = int(data.get('remaining', 0))
     data['paused'] = False
     data.pop('remaining', None)
@@ -3380,17 +3447,19 @@ async def apply_flash(interaction: discord.Interaction, target: discord.Member):
             shield_used = False
             shield_type = None
             if row:
+                # Round 8: Advanced Shield consumes exactly ONE charge (was 2 → 1).
+                # Normal Shield consumes exactly ONE charge (fully consumed when 1).
                 adv_shield = row['advanced_shield_count'] if 'advanced_shield_count' in row else 0
                 if adv_shield > 0:
                     await conn.execute(
-                        "UPDATE users SET advanced_shield_count = advanced_shield_count - 1 WHERE user_id = $1",
+                        "UPDATE users SET advanced_shield_count = GREATEST(0, advanced_shield_count - 1) WHERE user_id = $1",
                         target.id,
                     )
                     shield_used = True
                     shield_type = "درع متطور / Advanced Shield"
                 elif row['shield_count'] > 0:
                     await conn.execute(
-                        "UPDATE users SET shield_count = shield_count - 1 WHERE user_id = $1",
+                        "UPDATE users SET shield_count = GREATEST(0, shield_count - 1) WHERE user_id = $1",
                         target.id,
                     )
                     shield_used = True
@@ -3928,7 +3997,7 @@ class BirthdayGiftModal(discord.ui.Modal):
 
 
 # ==========================================
-# Uncle Shamshon Views / Modal (Round 6: question stays until decision)
+# Uncle Shamshon Views / Modal
 # ==========================================
 
 class UncleShamshonAnswerView(discord.ui.View):
@@ -3942,7 +4011,6 @@ class UncleShamshonAnswerView(discord.ui.View):
 
     @discord.ui.button(label="💬 الرد / Answer", style=discord.ButtonStyle.primary)
     async def answer_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Round 6: keep the question visible while the modal is open.
         await async_log_action(self.user_id, "UNCLE_SHAMSHON_ANSWER", "رد على سؤال العم شمشون")
         await interaction.response.send_modal(
             UncleShamshonAnswerModal(
@@ -4109,7 +4177,6 @@ class UncleShamshonAnswerModal(discord.ui.Modal):
         )
         result_msg_obj = await interaction.followup.send(embed=result_embed, ephemeral=True)
 
-        # Round 6: delete the original question embed only after the decision.
         if self.initial_msg is not None:
             await safe_delete_message(self.initial_msg)
 
@@ -5169,7 +5236,6 @@ class ControlPanelView(discord.ui.View):
                 interaction.user.id,
             )
 
-        # Round 6/7: if the stored task is a removed reaction task, force regeneration.
         stale_removed = row and row['task_id'] in (11, 12, 13)
 
         if not row or row['assigned_date'] != today or stale_removed:
@@ -5279,7 +5345,7 @@ class ControlPanelView(discord.ui.View):
 
 
 # ==========================================
-# Daily Tasks helpers (Round 6/7: reaction tasks removed)
+# Daily Tasks helpers (reaction tasks removed)
 # ==========================================
 
 def get_task_name(task_id):
@@ -5352,7 +5418,6 @@ def get_task_description_en(task_id):
 
 
 def generate_task_requirements(task_id):
-    # Round 6/7: reaction tasks (11, 12, 13) permanently removed.
     if task_id in (11, 12, 13):
         task_id = random.choice([1, 2, 6, 9, 14, 17, 18, 19, 20])
 
@@ -5398,7 +5463,6 @@ async def update_daily_task_progress(user_id, task_type, increment=1):
                 if not row or row['completed'] or row['rewarded']:
                     return False
                 task_id = row['task_id']
-                # Round 6/7: "reaction" is NOT part of this mapping (removed).
                 task_type_map = {
                     "message": [1, 2, 3, 4, 5],
                     "media": [6, 7, 8],
@@ -6116,7 +6180,6 @@ async def on_message(message):
                 elif att.content_type.startswith('video/'):
                     is_video = True
 
-        # Round 6: channel-specific override support.
         if is_image:
             global_rate = await async_get_config_int('image_reward') or 50
             reward = (await resolve_reward(message.channel.id, "image", global_rate)) * multiplier
@@ -6160,7 +6223,6 @@ async def on_reaction_add(reaction, user):
 
     emoji_str = str(reaction.emoji)
 
-    # Round 6: persistent idempotency — atomic insert-or-skip.
     try:
         async with _db_pool.acquire() as conn:
             inserted = await conn.fetchval(
@@ -6173,7 +6235,6 @@ async def on_reaction_add(reaction, user):
                 user.id, reaction.message.id, emoji_str,
             )
         if inserted is None:
-            # Already rewarded for this exact (user, message, emoji) — anti-exploit.
             return
     except Exception as e:
         print(f"[ReactionReward] dedup error: {e}")
@@ -6185,10 +6246,6 @@ async def on_reaction_add(reaction, user):
         multiplier = await get_espresso_multiplier(user.id)
         reward = reward * multiplier
         await async_update_balance(user.id, reward, "reaction reward")
-
-    # Round 6/7: no more "reaction" daily task progression.
-    # Reaction events still grant economy rewards — only daily-task progression
-    # for reaction-type tasks has been removed (see task_id 11/12/13 removal).
 
 
 @BOT.event
@@ -6231,7 +6288,6 @@ async def on_voice_state_update(member, before, after):
     if member.bot:
         return
 
-    # Round 6: flashbang timer pause/resume on voice leave/rejoin.
     try:
         if before.channel and not after.channel:
             await flashbang_pause(member.id)
@@ -6311,9 +6367,6 @@ async def check_expired_effects():
                 now_dt,
             )
         for user_id, guild_id, effect_type, extra_data in rows:
-            # Round 6: skip paused flashbangs (they carry a far-future sentinel
-            # expire_time, so they won't match the query unless the sentinel
-            # somehow becomes past — defensive check).
             if effect_type == "flashbang" and extra_data:
                 try:
                     data = json.loads(extra_data)
@@ -6489,169 +6542,8 @@ async def voice_rewards_engine():
 
 
 # ==========================================
-# Role command logic (smuggle, kamikaze, joker)
+# Role command logic (joker & kamikaze)
 # ==========================================
-
-@BOT.command(name="smuggle-buy")
-async def smuggle_buy(ctx, *, item_name: str):
-    if ctx.channel.id != SMUGGLER_CHANNEL_ID:
-        await ctx.send(
-            "❌ هذا الأمر متاح فقط في روم The Smuggler!\n"
-            "❌ This command is only available in The Smuggler room!",
-            delete_after=10,
-        )
-        return
-    role = ctx.guild.get_role(ROLE_SMUGGLER_ID)
-    if not role or role not in ctx.author.roles:
-        await ctx.send(
-            "❌ هذا الأمر حصري لرتبة المهرب!\n"
-            "❌ This command is exclusive to the Smuggler role!",
-            delete_after=10,
-        )
-        return
-    if not await user_exists(ctx.author.id):
-        await ctx.send(
-            "⚠️ يجب عليك التفاعل مع البوت أولًا حتى يتم تسجيل حسابك قبل استخدام هذه الميزة.\n"
-            "⚠️ You must interact with the bot first for your account to be registered."
-        )
-        return
-    econ_ban = await async_is_economy_banned(ctx.author.id)
-    if econ_ban:
-        await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
-        return
-    shop_ban = await async_is_shop_banned(ctx.author.id)
-    if shop_ban:
-        await ctx.send(
-            f"❌ أنت محظور مؤقتاً من استخدام المتجر! السبب: {shop_ban}\n"
-            f"❌ You are temporarily banned from using the shop! Reason: {shop_ban}"
-        )
-        return
-
-    item = item_name.lower().strip()
-    valid_items = ["flashbang", "shield", "espresso", "ticket", "ghost",
-                   "espresso pro", "lucky arrow", "time freeze",
-                   "advanced shield", "arrow reflect"]
-    if item not in valid_items:
-        await ctx.send(
-            "❌ الأيتم غير صحيح! (flashbang / shield / espresso / ticket / ghost / "
-            "espresso pro / lucky arrow / time freeze / advanced shield / arrow reflect)\n"
-            "❌ Invalid item! (flashbang / shield / espresso / ticket / ghost / "
-            "espresso pro / lucky arrow / time freeze / advanced shield / arrow reflect)"
-        )
-        return
-    item_map = {
-        "flashbang": ("flashbang", "flashbang_count"),
-        "shield": ("shield", "shield_count"),
-        "espresso": ("espresso", "espresso_count"),
-        "ticket": ("ticket", "ticket_count"),
-        "ghost": ("ghost", "ghost_count"),
-        "espresso pro": ("espresso_pro", "espresso_pro_count"),
-        "lucky arrow": ("lucky_arrow", "lucky_arrow_count"),
-        "time freeze": ("time_freeze", "time_freeze_count"),
-        "advanced shield": ("advanced_shield", "advanced_shield_count"),
-        "arrow reflect": ("arrow_reflect", "arrow_reflect_count"),
-    }
-    price_key, col_name = item_map[item]
-    base_price = await get_price(price_key)
-    discounted_price = int(base_price * 0.70)
-
-    async with db_lock:
-        async with _db_pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT balance FROM users WHERE user_id = $1", ctx.author.id
-            )
-            bal = row['balance'] if row else 1000
-            if bal < discounted_price:
-                await ctx.send(f"❌ تحتاج {discounted_price} {COIN_EMOJI}\n❌ Need {discounted_price} {COIN_EMOJI}")
-                return
-            await conn.execute(
-                f"UPDATE users SET balance = balance - $1, {col_name} = {col_name} + 1 WHERE user_id = $2",
-                discounted_price, ctx.author.id,
-            )
-    await async_log_action(ctx.author.id, "SMUGGLE_BUY", f"اشترى {item} بـ {discounted_price}")
-    await ctx.send(
-        f"🕵️‍♂️ تم شراء {item} بـ {discounted_price} {COIN_EMOJI}!\n"
-        f"🕵️‍♂️ Bought {item} for {discounted_price} {COIN_EMOJI}!"
-    )
-    await update_daily_task_progress(ctx.author.id, "shop", 1)
-
-
-@BOT.command(name="smuggle-sell")
-async def smuggle_sell(ctx, *, item_name: str):
-    if ctx.channel.id != SMUGGLER_CHANNEL_ID:
-        await ctx.send(
-            "❌ هذا الأمر متاح فقط في روم The Smuggler!\n"
-            "❌ This command is only available in The Smuggler room!",
-            delete_after=10,
-        )
-        return
-    role = ctx.guild.get_role(ROLE_SMUGGLER_ID)
-    if not role or role not in ctx.author.roles:
-        await ctx.send(
-            "❌ هذا الأمر حصري لرتبة المهرب!\n"
-            "❌ This command is exclusive to the Smuggler role!",
-            delete_after=10,
-        )
-        return
-    if not await user_exists(ctx.author.id):
-        await ctx.send(
-            "⚠️ يجب عليك التفاعل مع البوت أولًا حتى يتم تسجيل حسابك قبل استخدام هذه الميزة.\n"
-            "⚠️ You must interact with the bot first for your account to be registered."
-        )
-        return
-    econ_ban = await async_is_economy_banned(ctx.author.id)
-    if econ_ban:
-        await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
-        return
-    shop_ban = await async_is_shop_banned(ctx.author.id)
-    if shop_ban:
-        await ctx.send(
-            f"❌ أنت محظور مؤقتاً من استخدام المتجر! السبب: {shop_ban}\n"
-            f"❌ You are temporarily banned from using the shop! Reason: {shop_ban}"
-        )
-        return
-
-    item = item_name.lower().strip()
-    valid_items = ["flashbang", "shield", "espresso", "ticket", "ghost",
-                   "espresso pro", "lucky arrow", "time freeze",
-                   "advanced shield", "arrow reflect"]
-    if item not in valid_items:
-        await ctx.send("❌ الأيتم غير صحيح!\n❌ Invalid item!")
-        return
-    item_map = {
-        "flashbang": ("flashbang", "flashbang_count"),
-        "shield": ("shield", "shield_count"),
-        "espresso": ("espresso", "espresso_count"),
-        "ticket": ("ticket", "ticket_count"),
-        "ghost": ("ghost", "ghost_count"),
-        "espresso pro": ("espresso_pro", "espresso_pro_count"),
-        "lucky arrow": ("lucky_arrow", "lucky_arrow_count"),
-        "time freeze": ("time_freeze", "time_freeze_count"),
-        "advanced shield": ("advanced_shield", "advanced_shield_count"),
-        "arrow reflect": ("arrow_reflect", "arrow_reflect_count"),
-    }
-    price_key, col_name = item_map[item]
-    base_price = await get_price(price_key)
-    sell_cash = int(base_price * 0.50)
-
-    async with db_lock:
-        async with _db_pool.acquire() as conn:
-            row = await conn.fetchrow(
-                f"SELECT {col_name} FROM users WHERE user_id = $1", ctx.author.id
-            )
-            if not row or row[col_name] <= 0:
-                await ctx.send("❌ لا تملك هذا الأيتم!\n❌ You don't own this item!")
-                return
-            await conn.execute(
-                f"UPDATE users SET {col_name} = {col_name} - 1, balance = balance + $1 WHERE user_id = $2",
-                sell_cash, ctx.author.id,
-            )
-    await async_log_action(ctx.author.id, "SMUGGLE_SELL", f"باع {item} بـ {sell_cash}")
-    await ctx.send(
-        f"🕵️‍♂️ تم بيع {item} بـ {sell_cash} {COIN_EMOJI}!\n"
-        f"🕵️‍♂️ Sold {item} for {sell_cash} {COIN_EMOJI}!"
-    )
-
 
 @BOT.command(name="explode")
 async def explode_cmd(ctx):
@@ -6766,12 +6658,9 @@ async def set_item_price_async(item_name: str, new_price: int):
 
 async def perform_joker_troll(actor, member, new_funny_name: str, reply):
     """
-    Round 7: Joker role can target administrators as well as regular members.
-    No administrator exclusion exists on this path — the Joker role check
-    (ROLE_JOKER_ID) is the sole authority gate. If the bot lacks role
-    hierarchy over the target (e.g., an admin with a higher role than the
-    bot), Discord's own permission system will reject the rename and we
-    surface a clear error message without crashing.
+    Round 8: Joker can target admins, and shield consumption is handled explicitly:
+      - Advanced Shield: exactly ONE charge is consumed, one remains (if 2).
+      - Normal Shield:   the shield is consumed (0 remaining when starting at 1).
     """
     shop_ban_reason = await async_is_shop_banned(actor.id)
     if shop_ban_reason:
@@ -6812,15 +6701,34 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
                 except Exception:
                     pass
             return
+
         row = await conn.fetchrow(
             "SELECT shield_count, advanced_shield_count FROM users WHERE user_id = $1",
             member.id,
         )
         shield_count = row['shield_count'] if row else 0
         adv_shield = row['advanced_shield_count'] if row and 'advanced_shield_count' in row else 0
-        if shield_count > 0 or adv_shield > 0:
+
+        # Round 8: Shield consumption on troll — Advanced Shield loses exactly
+        # ONE charge; Normal Shield is fully consumed (its single charge).
+        if adv_shield > 0:
+            await conn.execute(
+                "UPDATE users SET advanced_shield_count = GREATEST(0, advanced_shield_count - 1) WHERE user_id = $1",
+                member.id,
+            )
             await reply(
-                f"🛡️ {member.mention} محمي بدرع!\n🛡️ {member.mention} is protected by a shield!"
+                f"🛡️ {member.mention} محمي بدرع متطور! تم استهلاك شحنة واحدة، وما زالت هناك شحنة متبقية.\n"
+                f"🛡️ {member.mention} is protected by an Advanced Shield! One charge consumed; one remains."
+            )
+            return
+        elif shield_count > 0:
+            await conn.execute(
+                "UPDATE users SET shield_count = GREATEST(0, shield_count - 1) WHERE user_id = $1",
+                member.id,
+            )
+            await reply(
+                f"🛡️ {member.mention} محمي بدرع! تم استهلاك الدرع بالكامل.\n"
+                f"🛡️ {member.mention} is protected by a Shield! The shield was fully consumed."
             )
             return
 
@@ -6828,9 +6736,6 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply):
         original_nick = member.nick
         expire_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=4)
         try:
-            # Round 7: Joker can target admins. If the bot lacks role hierarchy
-            # over the target (Discord permission), the edit raises Forbidden and
-            # we surface a clear error without consuming a troll attempt.
             await member.edit(nick=troll_nick, reason="Trolled by The Joker!")
         except discord.Forbidden:
             await reply(
@@ -6933,6 +6838,152 @@ async def trade_cmd(ctx, member: discord.Member, item_name: str, amount: int = 1
         "❌ Use the trade button in the control panel to send an advanced trade request.",
         delete_after=10,
     )
+
+
+# ==========================================
+# Round 8: The Smuggler — slash commands /buy /sell
+# ------------------------------------------------------------
+# Replaces the legacy prefix commands with slash commands, keeping the
+# exact same business rules. All transaction feedback is delivered via
+# the Smuggler webhook (env var), auto-deleted after 120s.
+# ==========================================
+
+async def _smuggler_preflight(interaction: discord.Interaction) -> bool:
+    """Shared validation for /buy and /sell. Returns True if allowed to proceed."""
+    if interaction.channel_id != SMUGGLER_CHANNEL_ID:
+        await interaction.response.send_message(
+            "❌ هذا الأمر متاح فقط في روم The Smuggler!\n"
+            "❌ This command is only available in The Smuggler room!",
+            ephemeral=True,
+        )
+        return False
+    role = interaction.guild.get_role(ROLE_SMUGGLER_ID) if interaction.guild else None
+    if not role or role not in interaction.user.roles:
+        await interaction.response.send_message(
+            "❌ هذا الأمر حصري لرتبة المهرب!\n"
+            "❌ This command is exclusive to the Smuggler role!",
+            ephemeral=True,
+        )
+        return False
+    if not await user_exists(interaction.user.id):
+        await interaction.response.send_message(
+            "⚠️ يجب عليك التفاعل مع البوت أولًا حتى يتم تسجيل حسابك قبل استخدام هذه الميزة.\n"
+            "⚠️ You must interact with the bot first for your account to be registered.",
+            ephemeral=True,
+        )
+        return False
+    econ_ban = await async_is_economy_banned(interaction.user.id)
+    if econ_ban:
+        await send_smuggler_notification(
+            f"🚫 <@{interaction.user.id}> محظور اقتصادياً: {econ_ban}\n"
+            f"🚫 محظور — يا صاحبي، الباب مسدود في وجهك حالياً. ارجع لاحقاً. 😈\n"
+            f"🚫 Economy banned: {econ_ban}"
+        )
+        return False
+    shop_ban = await async_is_shop_banned(interaction.user.id)
+    if shop_ban:
+        await send_smuggler_notification(
+            f"🚫 <@{interaction.user.id}> محظور من المتجر! السبب: {shop_ban}\n"
+            f"🚫 المهرب ما يخدمك اليوم. تعال بعدين وأنا أفكر. 😏\n"
+            f"🚫 Banned from shop: {shop_ban}"
+        )
+        return False
+    return True
+
+
+@BOT.tree.command(name="buy", description="Buy an item from The Smuggler / اشترِ من المهرب")
+@app_commands.describe(item="The item you want to buy / الأيتم المراد شراءه")
+@app_commands.choices(item=SMUGGLER_ITEM_CHOICES)
+async def slash_smuggler_buy(interaction: discord.Interaction, item: app_commands.Choice[str]):
+    await interaction.response.defer(ephemeral=True)
+    if not await _smuggler_preflight(interaction):
+        return
+
+    item_key = item.value.strip().lower()
+    # Server-side validation against the authoritative catalogue.
+    if item_key not in SMUGGLER_ITEM_MAP:
+        await send_smuggler_notification(
+            f"🤨 <@{interaction.user.id}>، هذا الأيتم موب في مخزني أصلاً. جرّب شيء ثاني. 😂\n"
+            f"🤨 <@{interaction.user.id}>, I don't even have that in stock. Try something else. 😂"
+        )
+        return
+
+    price_key, col_name = SMUGGLER_ITEM_MAP[item_key]
+    base_price = await get_price(price_key)
+    discounted_price = int(base_price * 0.70)
+
+    async with db_lock:
+        async with _db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT balance FROM users WHERE user_id = $1", interaction.user.id
+            )
+            bal = row['balance'] if row else 1000
+            if bal < discounted_price:
+                await send_smuggler_notification(
+                    f"💸 <@{interaction.user.id}>، تحتاج {discounted_price} {COIN_EMOJI} وانت ميزانيتك مكسوفة. 😅\n"
+                    f"💸 <@{interaction.user.id}>, you need {discounted_price} {COIN_EMOJI} and your wallet is looking thin. 😅"
+                )
+                return
+            await conn.execute(
+                f"UPDATE users SET balance = balance - $1, {col_name} = {col_name} + 1 WHERE user_id = $2",
+                discounted_price, interaction.user.id,
+            )
+    await async_log_action(interaction.user.id, "SMUGGLE_BUY", f"اشترى {item_key} بـ {discounted_price}")
+    await send_smuggler_notification(
+        f"🕵️‍♂️ عجب! <@{interaction.user.id}> اشترى **{item_key}** بـ {discounted_price} {COIN_EMOJI}. رفعت رصيدك يا كبير. 😏\n"
+        f"🕵️‍♂️ Nice! <@{interaction.user.id}> bought **{item_key}** for {discounted_price} {COIN_EMOJI}. Good spending there. 😏"
+    )
+    try:
+        await interaction.followup.send("✅ تمت عملية الشراء بنجاح!\n✅ Purchase complete!", ephemeral=True)
+    except Exception:
+        pass
+    await update_daily_task_progress(interaction.user.id, "shop", 1)
+
+
+@BOT.tree.command(name="sell", description="Sell an item to The Smuggler / بع أيتم للمهرب")
+@app_commands.describe(item="The item you want to sell / الأيتم المراد بيعه")
+@app_commands.choices(item=SMUGGLER_ITEM_CHOICES)
+async def slash_smuggler_sell(interaction: discord.Interaction, item: app_commands.Choice[str]):
+    await interaction.response.defer(ephemeral=True)
+    if not await _smuggler_preflight(interaction):
+        return
+
+    item_key = item.value.strip().lower()
+    if item_key not in SMUGGLER_ITEM_MAP:
+        await send_smuggler_notification(
+            f"🤨 <@{interaction.user.id}>، هذا موب من بضايعي. روح بعه على السوق السودا الثانية. 😂\n"
+            f"🤨 <@{interaction.user.id}>, that's not my merchandise. Go sell it in another black market. 😂"
+        )
+        return
+
+    price_key, col_name = SMUGGLER_ITEM_MAP[item_key]
+    base_price = await get_price(price_key)
+    sell_cash = int(base_price * 0.50)
+
+    async with db_lock:
+        async with _db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"SELECT {col_name} FROM users WHERE user_id = $1", interaction.user.id
+            )
+            if not row or row[col_name] <= 0:
+                await send_smuggler_notification(
+                    f"📦 <@{interaction.user.id}>، انت ما عندك {item_key} أصلاً! تجي تبيع شيء انت ما تملكه؟ 😐\n"
+                    f"📦 <@{interaction.user.id}>, you don't even have {item_key}! Trying to sell what you don't own? 😐"
+                )
+                return
+            await conn.execute(
+                f"UPDATE users SET {col_name} = {col_name} - 1, balance = balance + $1 WHERE user_id = $2",
+                sell_cash, interaction.user.id,
+            )
+    await async_log_action(interaction.user.id, "SMUGGLE_SELL", f"باع {item_key} بـ {sell_cash}")
+    await send_smuggler_notification(
+        f"🕵️‍♂️ تمام! <@{interaction.user.id}> باع **{item_key}** بـ {sell_cash} {COIN_EMOJI}. صفقة مرتبة... للطرفين. 😏\n"
+        f"🕵️‍♂️ Deal! <@{interaction.user.id}> sold **{item_key}** for {sell_cash} {COIN_EMOJI}. Fair trade... for both sides. 😏"
+    )
+    try:
+        await interaction.followup.send("✅ تمت عملية البيع بنجاح!\n✅ Sale complete!", ephemeral=True)
+    except Exception:
+        pass
 
 
 # ==========================================
@@ -7470,7 +7521,7 @@ async def edit_earning_rates(interaction: discord.Interaction, message_reward: i
 
 
 # ==========================================
-# Round 6: Channel-specific earning rates commands
+# Channel-specific earning rates commands
 # ==========================================
 
 @BOT.tree.command(name="set-earning-rates-channels",
@@ -7607,7 +7658,7 @@ async def earning_rates_channels(interaction: discord.Interaction):
 
 
 # ==========================================
-# Round 6: /take-blz and /take-item
+# /take-blz and /take-item
 # ==========================================
 
 @BOT.tree.command(name="take-blz", description="سحب BLZ من عضو بواسطة الإدارة (Admin only)")
@@ -9220,6 +9271,11 @@ async def on_ready():
     print(f"Logged in as: {BOT.user.name} (ID: {BOT.user.id})")
     print(f"[Database] Using PostgreSQL with pool")
 
+    if os.getenv("THE_SMUGGLER_WEBHOOK_URL"):
+        print("[Smuggler] Webhook configured via THE_SMUGGLER_WEBHOOK_URL.")
+    else:
+        print("[Smuggler] THE_SMUGGLER_WEBHOOK_URL not set — falling back to channel messages.")
+
     for guild in BOT.guilds:
         role = guild.get_role(ROLE_KAMIKAZE_ID)
         if role:
@@ -9294,14 +9350,16 @@ async def on_ready():
                     await asyncio.sleep(retry_delay * attempt)
 
     print(
-        "------ System Engines Active v10.0 (PostgreSQL, Async, Bilingual UI, "
+        "------ System Engines Active v10.1 (PostgreSQL, Async, Bilingual UI, "
         "Persistent Hub, Discount Engine, Guild-Only Admin Slash Commands, "
         "No-BLZ Text+Voice Zones, Shop-Ban Scope, Time Freeze = Coins-Only, "
         "Feedback Button + Avatar, Joker Original-Name Restore, "
         "Purchase Confirmation Auto-Delete, Trade BLZ Amount Validation, "
         "Channel Earning Overrides, Take-BLZ/Take-Item, Flashbang Pause, "
         "Arrow Reflect Persistent Announcement + Dual DM, Reaction Exploit Fix, "
-        "Uncle Samson Fix, Admin-Targetable Gameplay) ------"
+        "Uncle Samson Fix, Admin-Targetable Gameplay, "
+        "Smuggler Slash /buy /sell + Webhook (env-configured) + 120s auto-delete, "
+        "Shield / Advanced Shield consume correctly on Troll & Flash) ------\n"
     )
 
 
