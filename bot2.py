@@ -1703,7 +1703,7 @@ async def reject_if_shop_banned(interaction_or_ctx, send_callable=None):
 # ==========================================
 
 def ping_self():
-    URL = "https://suliman33-bladex-bot.hf.space"
+    URL = "https://blade-x-shop-aki1.onrender.com"
     time.sleep(30)
     while True:
         try:
