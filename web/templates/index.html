@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="toast" class="toast hidden"></div>
+
+<section class="tab-panel active" id="panel-overview">
+  <h1 data-i18n="overview">Overview</h1>
+  <div class="grid" id="statsGrid"></div>
+</section>
+
+<section class="tab-panel" id="panel-shop">
+  <h1 data-i18n="shop">Shop &amp; Items</h1>
+  <p class="hint" data-i18n="shopHint">Edit item prices and daily purchase limits. Miner ownership can never be granted here.</p>
+  <div class="table-wrap"><table id="shopTable">
+    <thead><tr><th>Item</th><th>Price</th><th>Daily limit</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+
+<section class="tab-panel" id="panel-users">
+  <h1 data-i18n="users">Users</h1>
+  <div class="toolbar">
+    <input id="userSearch" placeholder="Search by user ID…"/>
+    <button id="userSearchBtn" class="primary">Search</button>
+  </div>
+  <div class="table-wrap"><table id="usersTable">
+    <thead><tr><th>User ID</th><th>Balance</th><th>Total spent</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+  <div id="userDetail" class="detail hidden"></div>
+</section>
+
+<section class="tab-panel" id="panel-miners">
+  <h1 data-i18n="miners">BLADZ Miners</h1>
+  <div class="table-wrap"><table id="minersTable">
+    <thead><tr><th>Owner</th><th>Status</th><th>Total mined</th><th>Breakdowns</th><th>Repairs</th><th>Repair spend</th><th>Next cycle</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+
+<section class="tab-panel" id="panel-emoji">
+  <h1 data-i18n="emoji">Emoji Registry</h1>
+  <div class="toolbar">
+    <input id="emojiKey" placeholder="key (e.g. miner_working)"/>
+    <input id="emojiVal" placeholder="&lt;:name:id&gt; or unicode"/>
+    <button id="emojiAdd" class="primary">Save</button>
+  </div>
+  <div class="table-wrap"><table id="emojiTable">
+    <thead><tr><th>Key</th><th>Value</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+
+<section class="tab-panel" id="panel-messages">
+  <h1 data-i18n="messages">Messages &amp; Text</h1>
+  <div id="messagesForm" class="form-grid"></div>
+  <button id="messagesSave" class="primary">Save all</button>
+</section>
+
+<section class="tab-panel" id="panel-logs">
+  <h1 data-i18n="logs">Recent Activity</h1>
+  <div class="table-wrap"><table id="logsTable">
+    <thead><tr><th>Time</th><th>User</th><th>Action</th><th>Details</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+{% endblock %}
