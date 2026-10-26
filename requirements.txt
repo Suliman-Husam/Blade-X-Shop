@@ -5,3 +5,5 @@ requests
 flask
 Pillow
 asyncpg
+gunicorn
+psycopg[binary,pool]
