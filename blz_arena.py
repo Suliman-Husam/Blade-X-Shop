@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # ============================================================
 #  BLZ ARENA v8.6
 #  - Online games: Tic-Tac-Toe only (Mines Duel removed)
@@ -185,9 +185,6 @@ def dname(uid):   return _duser(uid)[0]
 def davatar(uid): return _duser(uid)[1]
 
 # ------------------------------------------------------------
-<<<<<<< HEAD
-#  DISCORD MATCH LOGGER  (async Â· non-blocking Â· deduplicated)
-=======
 #  DISCORD LOGGER — Gunicorn-safe lazy worker
 #  ------------------------------------------------------------------
 #  IMPORTANT: do NOT create the queue or the worker thread at module
@@ -201,7 +198,6 @@ def davatar(uid): return _duser(uid)[1]
 #  Fix: create the queue + worker lazily, inside the process that
 #  actually handles requests. Detect fork via os.getpid() and rebuild
 #  if the pid changed.
->>>>>>> 89fd15b3bd290583bfc1809f627a6799896f931b
 # ------------------------------------------------------------
 _log_q = None
 _log_worker_thread = None
@@ -216,36 +212,20 @@ def _post_embed(embed: dict):
     if not DISCORD_LOG_WEBHOOK:
         print("[discord-log] _post_embed skipped: no webhook configured", flush=True)
         return
-<<<<<<< HEAD
-
-    try:
-=======
     title = embed.get("title", "?")
     try:
         print(f"[discord-log] POST pid={os.getpid()} title={title!r}", flush=True)
->>>>>>> 89fd15b3bd290583bfc1809f627a6799896f931b
         response = requests.post(
             DISCORD_LOG_WEBHOOK,
             json={"embeds": [embed]},
             timeout=6,
         )
-<<<<<<< HEAD
-
-        print(
-            f"[discord-log] status={response.status_code} "
-            f"body={response.text[:500]}"
-        )
-
-        response.raise_for_status()
-
-=======
         body = (response.text or "")[:500]
         print(
             f"[discord-log] status={response.status_code} body={body} pid={os.getpid()}",
             flush=True,
         )
         response.raise_for_status()
->>>>>>> 89fd15b3bd290583bfc1809f627a6799896f931b
     except Exception as e:
         print(
             f"[discord-log] POST failed pid={os.getpid()} "
@@ -359,15 +339,7 @@ def _money_field(n) -> str:
         return f"ðŸª™ **{n}**"
 
 def log_match_start(m: dict, player_ids: list):
-<<<<<<< HEAD
-    if not DISCORD_LOG_WEBHOOK: return
-    lines = [f"â€¢ **{dname(p)}** (`{p}`)" for p in player_ids]
-=======
-    if not DISCORD_LOG_WEBHOOK:
-        print(f"[discord-log] match_start skipped (no webhook) match={m.get('id')}", flush=True)
-        return
-    lines = [f"• **{dname(p)}** (`{p}`)" for p in player_ids]
->>>>>>> 89fd15b3bd290583bfc1809f627a6799896f931b
+
     embed = {
         "title": f"ðŸŽ® Match Started â€” {m.get('game','?')}",
         "color": 0x4D7FFF,
@@ -1692,11 +1664,6 @@ def index(): return Response(HTML, mimetype="text/html")
 def lobby_page(code): return Response(HTML, mimetype="text/html")
 
 if __name__ == "__main__":
-<<<<<<< HEAD
-    print(f"[BLZ ARENA] listening on 0.0.0.0:{ARENA_PORT}")
-    print(f"[BLZ ARENA] fee={ARENA_FEE_PERCENT}%  bets={STANDARD_BETS}")
-=======
     print(f"[BLZ ARENA] listening on 0.0.0.0:{ARENA_PORT}", flush=True)
     print(f"[BLZ ARENA] fee={ARENA_FEE_PERCENT}%  bets={STANDARD_BETS}", flush=True)
->>>>>>> 89fd15b3bd290583bfc1809f627a6799896f931b
     app.run(host="0.0.0.0", port=ARENA_PORT, debug=False, use_reloader=False, threaded=True)
