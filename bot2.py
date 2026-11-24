@@ -92,18 +92,9 @@ MINER_CYCLE_SECONDS = 24 * 60 * 60
 MINER_REWARD = 500
 MINER_BREAK_CHANCE = 0.10
 
-# Round 10: independent bonus reward rolls for daily tasks (exact %)
-TASK_BONUS_ROLLS = [
-    ("coin_fixed",    0.70, "Coins (fixed)"),
-    ("ticket_x2",     0.30, "X2 Tickets"),
-    ("ghost",         0.35, "Ghost"),
-    ("time_freeze",   0.15, "Time Freeze"),
-    ("lucky_arrow",   0.20, "Lucky Arrow"),
-    ("arrow_reflect", 0.20, "Arrow Reflect"),
-    ("espresso_basic",0.15, "Espresso Basic"),
-    ("flashbang",     0.05, "Flashbang"),
-    ("shield",        0.03, "Shield"),
-]
+# Daily Tasks: base rewards only — bonus reward rolls intentionally disabled.
+# (The former TASK_BONUS_ROLLS table and its grant helper were removed; no
+#  bonus items/coins are generated when a daily task is completed.)
 
 
 async def init_db_pool():
@@ -390,6 +381,8 @@ async def init_db():
             ('price_lucky_arrow', None, 1500),
             ('price_time_freeze', None, 2500),
             ('price_advanced_shield', None, 5000),
+            # Bundle: 5000 + 2500 + 650 = 8150 when bought separately → 6990 (≈14% off)
+            ('price_protection_bundle', None, 6990),
             ('price_espresso_basic', None, 2000),
             ('price_espresso_pro', None, 5000),
             ('price_arrow_reflect', None, 1200),
@@ -425,6 +418,14 @@ async def init_db():
             ('daily_offer_item', "", None),
             ('daily_offer_discount', 0, None),
             ('daily_offer_expiry', "", None),
+            # Smuggler daily rotation (persistent state; safe INSERT-on-conflict)
+            ('smuggler_daily_date', "", None),
+            ('smuggler_daily_items', "[]", None),
+            ('smuggler_daily_prices', "{}", None),
+            ('smuggler_announced_date', "", None),
+            ('smuggler_panel_date', "", None),
+            ('smuggler_announce_msg_id', None, 0),
+            ('smuggler_announce_channel_id', None, 0),
             ('joker_preset_names', '["😂 بطاطا", "🍟 شيبس", "🤡 مهرج", "🦆 بطة", "🐸 ضفدع", "Potato", "Clown", "Duck", "Frog", "Banana"]', None),
             ('joker_avatar_enabled', 0, None),
             ('daily_limit_flashbang', 5, None),
@@ -439,6 +440,7 @@ async def init_db():
             ('daily_limit_joker_role', 3, None),
             ('daily_limit_arrow_reflect', 5, None),
             ('daily_limit_bladz_miner', 1, None),
+            ('daily_limit_protection_bundle', 2, None),
             ('discount_item', "", None),
             ('discount_percent', 0, None),
             ('discount_start', "", None),
@@ -927,6 +929,142 @@ SMUGGLER_PANEL_LABELS = {
     "advanced shield": "🛡️ Advanced Shield",
     "arrow reflect":   "🪞 Arrow Reflect",
 }
+
+
+# ==========================================
+# Smuggler — daily rotating stock & fluctuating prices (UTC)
+# ==========================================
+# State is persisted in `config` keys (smuggler_daily_*). Rotation is idempotent
+# per UTC date, so restarts never re-roll or duplicate the daily announcement.
+
+SMUGGLER_DAILY_ITEM_COUNT = 3
+SMUGGLER_PRICE_FLOOR = 0.85
+SMUGGLER_PRICE_CEIL = 1.15
+_SMUGLER_ROTATION_LOCK = asyncio.Lock()
+
+
+def _smuggler_today() -> str:
+    return datetime.now(timezone.utc).strftime('%Y-%m-%d')
+
+
+async def get_smuggler_daily_offers():
+    """Return (item_keys, {item_key: today's price}) for the current UTC day."""
+    today = _smuggler_today()
+    async with _SMUGLER_ROTATION_LOCK:
+        try:
+            date_str = await get_config_str('smuggler_daily_date')
+            items_raw = await get_config_str('smuggler_daily_items')
+            prices_raw = await get_config_str('smuggler_daily_prices')
+            if date_str == today and items_raw and prices_raw:
+                items = json.loads(items_raw)
+                prices = json.loads(prices_raw)
+                if (
+                    isinstance(items, list)
+                    and len(items) == SMUGGLER_DAILY_ITEM_COUNT
+                    and all(i in SMUGGLER_ITEM_MAP for i in items)
+                    and all(i in prices for i in items)
+                ):
+                    return items, prices
+        except Exception as exc:
+            print(f"[Smuggler] Failed to read daily state, rotating: {exc}")
+
+        items = random.sample(list(SMUGGLER_ITEM_MAP.keys()), SMUGGLER_DAILY_ITEM_COUNT)
+        prices = {}
+        for key in items:
+            price_key = SMUGGLER_ITEM_MAP[key][0]
+            base_price = await get_price(price_key)
+            price = int(round(base_price * random.uniform(SMUGGLER_PRICE_FLOOR, SMUGGLER_PRICE_CEIL)))
+            prices[key] = max(1, price)
+            # 2–3 units per player per day, tracked by the existing daily-limit table.
+            await set_config_int(f'daily_limit_smuggler_{key}', random.choice((2, 3)))
+
+        await set_config_str('smuggler_daily_date', today)
+        await set_config_str('smuggler_daily_items', json.dumps(items))
+        await set_config_str('smuggler_daily_prices', json.dumps(prices))
+        print(f"[Smuggler] Rotated daily stock: {items} prices={prices}")
+        return items, prices
+
+
+async def smuggler_offer_price(item_key: str):
+    """Return today's price for a smuggler item, or None if not in today's stock."""
+    _items, prices = await get_smuggler_daily_offers()
+    return prices.get(item_key)
+
+
+async def _smuggler_announce_channel():
+    channel_id = await get_config_int('smuggler_announce_channel_id')
+    if not channel_id:
+        channel_id = SMUGGLER_CHANNEL_ID
+    return BOT.get_channel(channel_id)
+
+
+async def _build_smuggler_daily_embed(items, prices):
+    lines = []
+    for key in items:
+        label = SMUGGLER_PANEL_LABELS.get(key, key)
+        limit = await get_daily_limit(f'smuggler_{key}') or 2
+        lines.append(f"• {label} — **{prices[key]} {COIN_EMOJI}** (حد يومي / daily limit: {limit})")
+    embed = discord.Embed(
+        title="🕵️ عرض المهرب اليومي / Today's Smuggler Stock",
+        description=(
+            "**🧭 عروض اليوم / Today's offers (UTC)**\n"
+            + "\n".join(lines)
+            + "\n\nالأسعار تتغير كل 24 ساعة (85%–115% من السعر الأساسي).\n"
+            "Prices refresh every 24h (85%–115% of base price)."
+        ),
+        color=discord.Color(WHITE_ACCENT),
+    )
+    embed.set_footer(text=f"Blade X · Smuggler · {_smuggler_today()} UTC")
+    return embed
+
+
+async def publish_smuggler_daily_announcement(items, prices, force: bool = False):
+    """Post the daily embed once; used by the rotation loop and auto recovery."""
+    today = _smuggler_today()
+    announced = await get_config_str('smuggler_announced_date')
+    if announced == today and not force:
+        return None
+    channel = await _smuggler_announce_channel()
+    if channel is None:
+        return None
+    try:
+        msg = await channel.send(embed=await _build_smuggler_daily_embed(items, prices))
+    except Exception as exc:
+        print(f"[Smuggler] Daily announcement failed: {exc}")
+        return None
+    await set_config_str('smuggler_announced_date', today)
+    await set_config_int('smuggler_announce_msg_id', msg.id)
+    return msg
+
+
+@tasks.loop(minutes=10)
+async def smuggler_daily_loop():
+    await BOT.wait_until_ready()
+    try:
+        items, prices = await get_smuggler_daily_offers()
+        today = _smuggler_today()
+        channel = await _smuggler_announce_channel()
+        need_post = (await get_config_str('smuggler_announced_date')) != today
+        if channel and not need_post:
+            msg_id = await get_config_int('smuggler_announce_msg_id')
+            if msg_id:
+                try:
+                    await channel.fetch_message(msg_id)
+                except Exception:
+                    need_post = True  # auto recovery: announcement was deleted
+        if need_post:
+            await publish_smuggler_daily_announcement(items, prices, force=True)
+
+        panel_date = await get_config_str('smuggler_panel_date')
+        smuggler_channel = BOT.get_channel(SMUGGLER_CHANNEL_ID)
+        if panel_date != today and smuggler_channel is not None:
+            try:
+                await _publish_smuggler_panels(smuggler_channel)
+                await set_config_str('smuggler_panel_date', today)
+            except Exception as exc:
+                print(f"[Smuggler] Panel refresh failed: {exc}")
+    except Exception as exc:
+        print(f"[Smuggler] Daily loop error: {exc}")
 
 
 # ==========================================
@@ -2568,6 +2706,9 @@ async def use_espresso_logic(interaction: discord.Interaction, user_id: int, gui
         else:
             await interaction.followup.send(msg, ephemeral=True)
         return
+    # Central, admin-configurable cooldown — checked BEFORE the item is consumed.
+    if not await check_item_cooldown(interaction, user_id, "espresso_use"):
+        return
     async with db_lock:
         async with _db_pool.acquire() as conn:
             if espresso_type == "espresso":
@@ -2611,6 +2752,9 @@ async def use_espresso_logic(interaction: discord.Interaction, user_id: int, gui
                 user_id, guild_id, effect_type, expire_dt,
             )
 
+    # Only record the cooldown after the item was actually consumed/effect applied.
+    await consume_item_cooldown(user_id, "espresso_use")
+
     try:
         guild = interaction.guild or BOT.get_guild(guild_id)
         if guild:
@@ -2649,12 +2793,8 @@ async def use_ticket_logic(interaction):
             ephemeral=True,
         )
         return
-    if not await check_cooldown(interaction.user.id, 'lottery', 10):
-        await interaction.followup.send(
-            "⏳ رجاءً انتظر 10 ثوانٍ قبل إعادة استخدام هذه الميزة.\n"
-            "⏳ Please wait 10 seconds before using this feature again.",
-            ephemeral=True,
-        )
+    # Central, admin-configurable cooldown — checked before the ticket is consumed.
+    if not await check_item_cooldown(interaction, interaction.user.id, "lucky_ticket"):
         return
     win_percent = await async_get_config_int('lottery_win_percent') or 50
     if win_percent < 0 or win_percent > 100:
@@ -2682,6 +2822,9 @@ async def use_ticket_logic(interaction):
                     "UPDATE users SET balance = balance + 850 WHERE user_id = $1",
                     interaction.user.id,
                 )
+
+    # Recorded only after the ticket was successfully consumed.
+    await consume_item_cooldown(interaction.user.id, "lucky_ticket")
 
     first_embed = discord.Embed(
         title="🎰 تدور العجلة... / Spinning the wheel...",
@@ -2798,6 +2941,10 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
             await interaction.followup.send(msg, ephemeral=True)
         return
 
+    # Central, admin-configurable cooldown — checked before any item/balance change.
+    if not await check_item_cooldown(interaction, user.id, "lucky_arrow"):
+        return
+
     async with db_lock:
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -2824,14 +2971,6 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
                 else:
                     await interaction.followup.send(msg, ephemeral=True)
                 return
-            if not await check_cooldown_db(conn, user.id, 'lucky_arrow', 300):
-                msg = "⏳ انتظر 5 دقائق بين كل استخدام!\n⏳ Please wait 5 minutes between uses!"
-                if not interaction.response.is_done():
-                    await interaction.response.send_message(msg, ephemeral=True)
-                else:
-                    await interaction.followup.send(msg, ephemeral=True)
-                return
-
             reflect_row = await conn.fetchrow(
                 "SELECT arrow_reflect_count FROM users WHERE user_id = $1",
                 target.id,
@@ -2893,6 +3032,7 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
                     await interaction.followup.send(embed=embed, ephemeral=False)
 
                 await send_arrow_reflect_notifications(user, target, steal_amount)
+                await consume_item_cooldown(user.id, "lucky_arrow")
                 return
 
             steal_amount = _lucky_arrow_amount(target_bal)
@@ -2943,6 +3083,8 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
     except Exception as exc:
         print(f"[LuckyArrow] DM to target failed: {exc}")
 
+    await consume_item_cooldown(user.id, "lucky_arrow")
+
 
 @BOT.tree.command(name="arrow", description="استخدم سهم الحظ على عضو آخر / Use a lucky arrow on another member")
 @app_commands.describe(target="العضو المستهدف / Target member")
@@ -2978,6 +3120,10 @@ async def text_arrow(ctx, target: discord.Member):
         await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
 
+    # Central, admin-configurable cooldown — checked before any item/balance change.
+    if not await check_item_cooldown(ctx.send, user.id, "lucky_arrow"):
+        return
+
     async with db_lock:
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", target.id)
@@ -2994,10 +3140,6 @@ async def text_arrow(ctx, target: discord.Member):
             if not row or row['lucky_arrow_count'] <= 0:
                 await ctx.send("❌ ليس لديك أسهم حظ!\n❌ You don't have Lucky Arrows!")
                 return
-            if not await check_cooldown_db(conn, user.id, 'lucky_arrow', 300):
-                await ctx.send("⏳ انتظر 5 دقائق بين كل استخدام!\n⏳ Please wait 5 minutes between uses!")
-                return
-
             reflect_row = await conn.fetchrow(
                 "SELECT arrow_reflect_count FROM users WHERE user_id = $1", target.id
             )
@@ -3040,6 +3182,7 @@ async def text_arrow(ctx, target: discord.Member):
                 )
                 await ctx.send(embed=embed)
                 await send_arrow_reflect_notifications(user, target, steal_amount)
+                await consume_item_cooldown(user.id, "lucky_arrow")
                 return
 
             steal_amount = _lucky_arrow_amount(target_bal)
@@ -3086,6 +3229,8 @@ async def text_arrow(ctx, target: discord.Member):
         await target.send(embed=dm_embed)
     except Exception as exc:
         print(f"[LuckyArrow] DM to target failed: {exc}")
+
+    await consume_item_cooldown(user.id, "lucky_arrow")
 
 
 # ==========================================
@@ -3145,6 +3290,10 @@ async def apply_time_freeze(interaction: discord.Interaction, target: discord.Me
             await interaction.followup.send(msg, ephemeral=True)
         return
 
+    # Central, admin-configurable cooldown — checked before the item is consumed.
+    if not await check_item_cooldown(interaction, user.id, "time_freeze"):
+        return
+
     async with db_lock:
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -3178,6 +3327,8 @@ async def apply_time_freeze(interaction: discord.Interaction, target: discord.Me
                 target.id, interaction.guild.id, expire_dt,
             )
 
+    # Recorded only after the freeze item was successfully consumed.
+    await consume_item_cooldown(user.id, "time_freeze")
     _time_freeze_cache[target.id] = True
     _time_freeze_cache_time[target.id] = time.time()
     await async_log_action(user.id, "TIME_FREEZE", f"جمد {target.name} لمدة ساعة واحدة")
@@ -3243,6 +3394,10 @@ async def text_freeze(ctx, target: discord.Member):
         await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
 
+    # Central, admin-configurable cooldown — checked before the item is consumed.
+    if not await check_item_cooldown(ctx.send, user.id, "time_freeze"):
+        return
+
     async with db_lock:
         async with _db_pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -3268,6 +3423,8 @@ async def text_freeze(ctx, target: discord.Member):
                 target.id, ctx.guild.id, expire_dt,
             )
 
+    # Recorded only after the freeze item was successfully consumed.
+    await consume_item_cooldown(user.id, "time_freeze")
     _time_freeze_cache[target.id] = True
     _time_freeze_cache_time[target.id] = time.time()
     await async_log_action(user.id, "TIME_FREEZE", f"جمد {target.name} لمدة ساعة واحدة")
@@ -3319,6 +3476,10 @@ async def gift_shield(interaction: discord.Interaction, target: discord.Member, 
         )
         return
 
+    # Central, admin-configurable cooldown — checked before the shield is transferred.
+    if not await check_item_cooldown(interaction, user.id, "shield_use"):
+        return
+
     if shield_type == "advanced":
         col = "advanced_shield_count"
         display = "درع متطور / Advanced Shield"
@@ -3335,12 +3496,6 @@ async def gift_shield(interaction: discord.Interaction, target: discord.Member, 
                     ephemeral=True,
                 )
                 return
-            if not await check_cooldown_db(conn, user.id, 'gift_shield', 600):
-                await interaction.followup.send(
-                    "⏳ انتظر 10 دقائق بين كل إهداء!\n⏳ Please wait 10 minutes between gifts!",
-                    ephemeral=True,
-                )
-                return
             await conn.execute(f"UPDATE users SET {col} = {col} - 1 WHERE user_id = $1", user.id)
             await conn.execute(
                 "INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
@@ -3348,6 +3503,8 @@ async def gift_shield(interaction: discord.Interaction, target: discord.Member, 
             )
             await conn.execute(f"UPDATE users SET {col} = {col} + 1 WHERE user_id = $1", target.id)
 
+    # Recorded only after the shield was actually transferred.
+    await consume_item_cooldown(user.id, "shield_use")
     await async_log_action(user.id, "GIFT_SHIELD", f"أهدى {display} إلى {target.name}")
     embed = discord.Embed(
         title="🎁 إهداء درع! / Shield Gift!",
@@ -3403,6 +3560,10 @@ async def text_gift_shield(ctx, target: discord.Member, shield_type: str = "norm
         await ctx.send(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
         return
 
+    # Central, admin-configurable cooldown — checked before the shield is transferred.
+    if not await check_item_cooldown(ctx.send, user.id, "shield_use"):
+        return
+
     if shield_type == "advanced":
         col = "advanced_shield_count"
         display = "درع متطور / Advanced Shield"
@@ -3416,9 +3577,6 @@ async def text_gift_shield(ctx, target: discord.Member, shield_type: str = "norm
             if not row or row[col] <= 0:
                 await ctx.send(f"❌ ليس لديك {display} لإهدائها!\n❌ You don't have {display} to gift!")
                 return
-            if not await check_cooldown_db(conn, user.id, 'gift_shield', 600):
-                await ctx.send("⏳ انتظر 10 دقائق بين كل إهداء!\n⏳ Please wait 10 minutes between gifts!")
-                return
             await conn.execute(f"UPDATE users SET {col} = {col} - 1 WHERE user_id = $1", user.id)
             await conn.execute(
                 "INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
@@ -3426,6 +3584,8 @@ async def text_gift_shield(ctx, target: discord.Member, shield_type: str = "norm
             )
             await conn.execute(f"UPDATE users SET {col} = {col} + 1 WHERE user_id = $1", target.id)
 
+    # Recorded only after the shield was actually transferred.
+    await consume_item_cooldown(user.id, "shield_use")
     await async_log_action(user.id, "GIFT_SHIELD", f"أهدى {display} إلى {target.name}")
     embed = discord.Embed(
         title="🎁 إهداء درع! / Shield Gift!",
@@ -3775,6 +3935,367 @@ class TradeModal(discord.ui.Modal):
             pass
 
 
+# ----------------------------------------------------------
+# Modern ephemeral /trade panel (additive — legacy /trade args still work)
+# ----------------------------------------------------------
+
+TRADE_PANEL_OPTIONS = [
+    ("flashbang",      "💥 Flashbang"),
+    ("shield",         "🛡️ Shield"),
+    ("espresso",       "☕ Espresso"),
+    ("ticket",         "🎰 Lucky Ticket"),
+    ("ghost",          "👻 Ghost"),
+    ("lucky_arrow",    "🎯 Lucky Arrow"),
+    ("time_freeze",    "⏳ Time Freeze"),
+    ("advanced_shield","🛡️ Advanced Shield"),
+    ("espresso_basic", "☕ Espresso Basic"),
+    ("espresso_pro",   "☕ Espresso Pro"),
+    ("arrow_reflect",  "🪞 Arrow Reflect"),
+    ("BLZ",            "🪙 BLZ (coins)"),
+]
+
+
+def _trade_panel_build_embed(view: "TradePanelView") -> discord.Embed:
+    target_text = f"<@{view.target_id}>" if view.target_id else "—"
+    offer_text = f"{view.offer_qty}x {view.offer_key}" if view.offer_key else "—"
+    request_text = f"{view.request_qty}x {view.request_key}" if view.request_key else "—"
+    embed = discord.Embed(
+        title="🤝 صانع طلب التداول / Trade Request Builder",
+        description=(
+            "اختر العضو، ما تقدمه، وما تطلبه، ثم اضغط إرسال.\n"
+            "Select the member, your offer and your request, then press Send.\n\n"
+            f"👤 **العضو / Member:** {target_text}\n"
+            f"🎁 **تقدم / You offer:** {offer_text}\n"
+            f"🎯 **تطلب / You request:** {request_text}\n\n"
+            "*اللوحة خاصة بك فقط / This panel is visible only to you.*"
+        ),
+        color=discord.Color(WHITE_ACCENT),
+    )
+    embed.set_footer(text="Blade X · Trade Builder · Ephemeral")
+    return embed
+
+
+class TradePanelQuantitiesModal(discord.ui.Modal):
+    def __init__(self, view: "TradePanelView"):
+        super().__init__(title="🔢 تعديل الكميات / Set quantities")
+        self.panel = view
+        self.offer_qty_input = discord.ui.TextInput(
+            label="كمية ما تقدمه / Offer amount", default=str(view.offer_qty),
+            max_length=3, required=True,
+        )
+        self.request_qty_input = discord.ui.TextInput(
+            label="كمية ما تطلبه / Request amount", default=str(view.request_qty),
+            max_length=3, required=True,
+        )
+        self.add_item(self.offer_qty_input)
+        self.add_item(self.request_qty_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await self.panel.interaction_check(interaction):
+            return
+        try:
+            oq = int(self.offer_qty_input.value.strip())
+            rq = int(self.request_qty_input.value.strip())
+            if not (1 <= oq <= 99 and 1 <= rq <= 99):
+                raise ValueError
+        except (TypeError, ValueError):
+            await interaction.response.send_message(
+                "❌ الكميات يجب أن تكون بين 1 و99.\n❌ Quantities must be 1–99.",
+                ephemeral=True,
+            )
+            return
+        self.panel.offer_qty = oq
+        self.panel.request_qty = rq
+        await interaction.response.edit_message(
+            embed=_trade_panel_build_embed(self.panel), view=self.panel
+        )
+
+
+async def initiate_panel_trade(interaction: discord.Interaction, target: discord.Member,
+                               offer_key: str, offer_qty: int,
+                               request_key: str, request_qty: int):
+    """Create and dispatch a trade built by the ephemeral /trade panel.
+
+    Uses the same pending-trade store, TradeResponseView and accept/reject/report
+    buttons as the legacy trade engine. The trade payload is immutable once created.
+    """
+    user = interaction.user
+    if target.id == user.id:
+        await interaction.followup.send(
+            "❌ لا يمكنك التداول مع نفسك!\n❌ You cannot trade with yourself!", ephemeral=True
+        )
+        return
+    if getattr(target, "bot", False):
+        await interaction.followup.send(
+            "❌ لا يمكن التداول مع بوت!\n❌ You cannot trade with a bot!", ephemeral=True
+        )
+        return
+    shop_ban_reason = await async_is_shop_banned(user.id)
+    if shop_ban_reason:
+        await interaction.followup.send(
+            f"❌ أنت محظور مؤقتاً من استخدام المتجر! السبب: {shop_ban_reason}\n"
+            f"❌ You are temporarily banned from using the shop! Reason: {shop_ban_reason}",
+            ephemeral=True,
+        )
+        return
+    econ_ban = await async_is_economy_banned(user.id)
+    if econ_ban:
+        await interaction.followup.send(
+            f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True
+        )
+        return
+    if not (1 <= offer_qty <= 99 and 1 <= request_qty <= 99):
+        await interaction.followup.send(
+            "❌ الكميات يجب أن تكون بين 1 و99.\n❌ Quantities must be 1–99.", ephemeral=True
+        )
+        return
+
+    offer_is_currency = (offer_key == "BLZ")
+    request_is_currency = (request_key == "BLZ")
+    offer_col = None if offer_is_currency else resolve_trade_column(offer_key)
+    request_col = None if request_is_currency else resolve_trade_column(request_key)
+    if (not offer_is_currency and not offer_col) or (not request_is_currency and not request_col):
+        await interaction.followup.send(
+            "❌ أيتم غير صالح!\n❌ Invalid item!", ephemeral=True
+        )
+        return
+
+    async with _db_pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", user.id)
+        sender_balance = row['balance'] if row else 1000
+        if offer_is_currency and sender_balance < offer_qty:
+            await interaction.followup.send(
+                f"❌ رصيدك غير كافٍ! تحتاج {offer_qty} {COIN_EMOJI}, لديك {sender_balance} {COIN_EMOJI}\n"
+                f"❌ Insufficient balance! Need {offer_qty} {COIN_EMOJI}, have {sender_balance} {COIN_EMOJI}",
+                ephemeral=True,
+            )
+            return
+        if offer_col:
+            row = await conn.fetchrow(f"SELECT {offer_col} FROM users WHERE user_id = $1", user.id)
+            have = row[offer_col] if row else 0
+            if have < offer_qty:
+                await interaction.followup.send(
+                    f"❌ ليس لديك كمية كافية من `{offer_col}` (تحتاج {offer_qty}, لديك {have})\n"
+                    f"❌ You don't have enough `{offer_col}` (need {offer_qty}, have {have})",
+                    ephemeral=True,
+                )
+                return
+        if request_is_currency:
+            row = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", target.id)
+            have_target = row['balance'] if row else 0
+            if have_target < request_qty:
+                await interaction.followup.send(
+                    f"❌ {target.mention} لا يملك رصيداً كافياً ({have_target} {COIN_EMOJI})\n"
+                    f"❌ {target.mention} doesn't have enough balance ({have_target} {COIN_EMOJI})",
+                    ephemeral=True,
+                )
+                return
+        else:
+            row = await conn.fetchrow(f"SELECT {request_col} FROM users WHERE user_id = $1", target.id)
+            have_target = row[request_col] if row else 0
+            if have_target < request_qty:
+                await interaction.followup.send(
+                    f"❌ {target.mention} لا يملك كمية كافية من `{request_key}` (لديه {have_target})\n"
+                    f"❌ {target.mention} doesn't have enough `{request_key}` (has {have_target})",
+                    ephemeral=True,
+                )
+                return
+
+    trade_id = secrets.token_urlsafe(8)
+    _pending_trades[trade_id] = {
+        'sender_id': user.id,
+        'receiver_id': target.id,
+        'guild_id': interaction.guild.id if interaction.guild else None,
+        'channel_id': interaction.channel.id if interaction.channel else None,
+        'requested_col': request_col,
+        'requested_qty': request_qty,
+        'requested_is_currency': request_is_currency,
+        'offer_items': {} if offer_is_currency else {offer_col: offer_qty},
+        'offer_currency': offer_qty if offer_is_currency else 0,
+        'offer_label': offer_key,
+        'request_label': request_key,
+        'source': 'ephemeral_panel',
+        'timestamp': datetime.now(timezone.utc),
+        'reported': False,
+    }
+
+    offer_display = f"{offer_qty} {COIN_EMOJI}" if offer_is_currency else f"{offer_qty}x {offer_key}"
+    request_display = f"{request_qty} {COIN_EMOJI}" if request_is_currency else f"{request_qty}x {request_key}"
+    embed = discord.Embed(
+        title="🤝 طلب تداول جديد / New Trade Request",
+        description=(
+            f"📩 **من / From:** {user.mention}\n"
+            f"**يعرض / Offers:** {offer_display}\n"
+            f"**يطلب منك / Requests from you:** {request_display}"
+        ),
+        color=discord.Color(WHITE_ACCENT),
+    )
+    embed.set_footer(
+        text=f"Trade ID: {trade_id} | هذا الطلب مفتوح حتى يتم الرد / This request is open until replied"
+    )
+    view = TradeResponseView(trade_id, "ar")
+    file = None
+    try:
+        file = discord.File("Trade/Trade Request.png", filename="trade_request.png")
+        embed.set_image(url="attachment://trade_request.png")
+    except Exception:
+        pass
+
+    dm_sent = await send_temporary_dm(target, embed=embed, view=view, duration=None, file=file)
+    if not dm_sent:
+        _pending_trades.pop(trade_id, None)
+        _trade_locks.pop(trade_id, None)
+        await interaction.followup.send(
+            "❌ فشل إرسال رسالة خاصة للعضو!\n❌ Failed to send DM to the member!", ephemeral=True
+        )
+        return
+
+    await async_log_action(
+        user.id, "TRADE_REQUEST",
+        f"Panel trade: offers {offer_display}, requests {request_display} from {target.name}",
+    )
+    await interaction.followup.send(
+        f"✅ تم إرسال طلب التداول إلى {target.mention}!\n"
+        f"✅ Trade request sent to {target.mention}!",
+        ephemeral=True,
+    )
+
+
+class TradePanelView(discord.ui.View):
+    """Ephemeral, owner-only builder for /trade."""
+
+    def __init__(self, user_id: int, guild_id: int):
+        super().__init__(timeout=300)
+        self.user_id = user_id
+        self.guild_id = guild_id
+        self.target_id = None
+        self.offer_key = None
+        self.offer_qty = 1
+        self.request_key = None
+        self.request_qty = 1
+        self.submitted = False
+
+        self.user_select = discord.ui.UserSelect(
+            placeholder="👤 اختر العضو المقابل / Select the other member",
+            row=0,
+        )
+        self.user_select.callback = self._on_user_select
+        self.add_item(self.user_select)
+
+        options = [
+            discord.SelectOption(label=label, value=value)
+            for value, label in TRADE_PANEL_OPTIONS
+        ]
+        self.offer_select = discord.ui.Select(
+            placeholder="🎁 ما الذي تقدمه؟ / What do you offer?",
+            options=options[:25], row=1,
+        )
+        self.offer_select.callback = self._on_offer_select
+        self.add_item(self.offer_select)
+
+        self.request_select = discord.ui.Select(
+            placeholder="🎯 ماذا تطلب؟ / What do you request?",
+            options=options[:25], row=2,
+        )
+        self.request_select.callback = self._on_request_select
+        self.add_item(self.request_select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "❌ هذه اللوحة ليست لك!\n❌ This panel is not yours!", ephemeral=True
+            )
+            return False
+        if self.submitted:
+            await interaction.response.send_message(
+                "⏳ تم إرسال الطلب بالفعل.\n⏳ This request was already sent.", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _refresh(self, interaction):
+        await interaction.response.edit_message(
+            embed=_trade_panel_build_embed(self), view=self
+        )
+
+    async def _on_user_select(self, interaction: discord.Interaction):
+        if not await self.interaction_check(interaction):
+            return
+        selected_id = int(self.user_select.values[0])
+        if selected_id == self.user_id:
+            await interaction.response.send_message(
+                "❌ لا يمكنك التداول مع نفسك!\n❌ You cannot trade with yourself!", ephemeral=True
+            )
+            return
+        self.target_id = selected_id
+        await self._refresh(interaction)
+
+    async def _on_offer_select(self, interaction: discord.Interaction):
+        if not await self.interaction_check(interaction):
+            return
+        self.offer_key = self.offer_select.values[0]
+        await self._refresh(interaction)
+
+    async def _on_request_select(self, interaction: discord.Interaction):
+        if not await self.interaction_check(interaction):
+            return
+        self.request_key = self.request_select.values[0]
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="🔢 كميات / Quantities", style=discord.ButtonStyle.secondary, row=3)
+    async def quantities_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self.interaction_check(interaction):
+            return
+        await interaction.response.send_modal(TradePanelQuantitiesModal(self))
+
+    @discord.ui.button(label="✅ إرسال / Send", style=discord.ButtonStyle.success, row=3)
+    async def send_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self.interaction_check(interaction):
+            return
+        if not (self.target_id and self.offer_key and self.request_key):
+            await interaction.response.send_message(
+                "❌ أكمل اختيار العضو والOffer والطلب أولاً.\n"
+                "❌ Please select the member, your offer and your request first.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild or BOT.get_guild(self.guild_id)
+        target = guild.get_member(self.target_id) if guild else None
+        if target is None and guild:
+            try:
+                target = await guild.fetch_member(self.target_id)
+            except Exception:
+                target = None
+        if target is None:
+            await interaction.followup.send(
+                "❌ لم يتم العثور على العضو!\n❌ Member not found!", ephemeral=True
+            )
+            return
+        self.submitted = True
+        try:
+            await initiate_panel_trade(
+                interaction, target, self.offer_key, self.offer_qty,
+                self.request_key, self.request_qty,
+            )
+        finally:
+            self.stop()
+
+    @discord.ui.button(label="❌ إلغاء / Cancel", style=discord.ButtonStyle.danger, row=3)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "❌ هذه اللوحة ليست لك!\n❌ This panel is not yours!", ephemeral=True
+            )
+            return
+        self.stop()
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await safe_delete_message(interaction.message)
+        except Exception:
+            pass
+
+
 class TradeResponseView(discord.ui.View):
     def __init__(self, trade_id, lang):
         super().__init__(timeout=None)
@@ -3878,21 +4399,39 @@ class TradeResponseView(discord.ui.View):
                             _pending_trades.pop(self.trade_id, None)
                             _trade_locks.pop(self.trade_id, None)
                             return
-                    row = await conn.fetchrow(
-                        f"SELECT {data['requested_col']} FROM users WHERE user_id = $1",
-                        data['receiver_id'],
-                    )
-                    have = row[data['requested_col']] if row else 0
-                    if not row or have < data['requested_qty']:
-                        await interaction.followup.send(
-                            f"❌ أنت لم تعد تملك كمية كافية من {data['requested_col']} (لديك {have})\n"
-                            f"❌ You no longer have enough {data['requested_col']} (have {have})",
-                            ephemeral=True,
+                    if data.get('requested_is_currency'):
+                        # Panel-originated trade: the requested side is BLZ.
+                        row = await conn.fetchrow(
+                            "SELECT balance FROM users WHERE user_id = $1",
+                            data['receiver_id'],
                         )
-                        self.stop()
-                        _pending_trades.pop(self.trade_id, None)
-                        _trade_locks.pop(self.trade_id, None)
-                        return
+                        have = row['balance'] if row else 0
+                        if have < data['requested_qty']:
+                            await interaction.followup.send(
+                                f"❌ لم تعد تملك رصيداً كافياً ({have} {COIN_EMOJI})\n"
+                                f"❌ You no longer have enough balance ({have} {COIN_EMOJI})",
+                                ephemeral=True,
+                            )
+                            self.stop()
+                            _pending_trades.pop(self.trade_id, None)
+                            _trade_locks.pop(self.trade_id, None)
+                            return
+                    else:
+                        row = await conn.fetchrow(
+                            f"SELECT {data['requested_col']} FROM users WHERE user_id = $1",
+                            data['receiver_id'],
+                        )
+                        have = row[data['requested_col']] if row else 0
+                        if not row or have < data['requested_qty']:
+                            await interaction.followup.send(
+                                f"❌ أنت لم تعد تملك كمية كافية من {data['requested_col']} (لديك {have})\n"
+                                f"❌ You no longer have enough {data['requested_col']} (have {have})",
+                                ephemeral=True,
+                            )
+                            self.stop()
+                            _pending_trades.pop(self.trade_id, None)
+                            _trade_locks.pop(self.trade_id, None)
+                            return
 
                     for col, qty in data['offer_items'].items():
                         await conn.execute(f"UPDATE users SET {col} = {col} - $1 WHERE user_id = $2", qty, data['sender_id'])
@@ -3910,18 +4449,32 @@ class TradeResponseView(discord.ui.View):
                             "UPDATE users SET balance = balance + $1 WHERE user_id = $2",
                             data['offer_currency'], data['receiver_id'],
                         )
-                    await conn.execute(
-                        f"UPDATE users SET {data['requested_col']} = {data['requested_col']} - $1 WHERE user_id = $2",
-                        data['requested_qty'], data['receiver_id'],
-                    )
-                    await conn.execute(
-                        "INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
-                        data['sender_id'],
-                    )
-                    await conn.execute(
-                        f"UPDATE users SET {data['requested_col']} = {data['requested_col']} + $1 WHERE user_id = $2",
-                        data['requested_qty'], data['sender_id'],
-                    )
+                    if data.get('requested_is_currency'):
+                        await conn.execute(
+                            "UPDATE users SET balance = GREATEST(0, balance - $1) WHERE user_id = $2",
+                            data['requested_qty'], data['receiver_id'],
+                        )
+                        await conn.execute(
+                            "INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
+                            data['sender_id'],
+                        )
+                        await conn.execute(
+                            "UPDATE users SET balance = balance + $1 WHERE user_id = $2",
+                            data['requested_qty'], data['sender_id'],
+                        )
+                    else:
+                        await conn.execute(
+                            f"UPDATE users SET {data['requested_col']} = {data['requested_col']} - $1 WHERE user_id = $2",
+                            data['requested_qty'], data['receiver_id'],
+                        )
+                        await conn.execute(
+                            "INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
+                            data['sender_id'],
+                        )
+                        await conn.execute(
+                            f"UPDATE users SET {data['requested_col']} = {data['requested_col']} + $1 WHERE user_id = $2",
+                            data['requested_qty'], data['sender_id'],
+                        )
 
             await async_log_action(data['sender_id'], "TRADE_ACCEPT", f"تم قبول التداول مع {data['receiver_id']}")
             await async_log_action(data['receiver_id'], "TRADE_ACCEPT_RECV", f"تم قبول التداول مع {data['sender_id']}")
@@ -4195,19 +4748,55 @@ async def apply_flash(interaction: discord.Interaction, target: discord.Member):
             "❌ لا يمكنك إلقاء فلاش على نفسك!\n❌ You cannot flash yourself!", ephemeral=True
         )
         return
-    if not await ensure_user_registered(interaction):
-        return
-    if not await check_cooldown(user.id, 'flashbang_use', 10):
+    # Flashbang safety gate (Mod 5): no bots, no self-bot, no guild owner/admin,
+    # no higher-or-equal role, and the bot must actually be able to mute the target.
+    if getattr(target, "bot", False) or (BOT.user is not None and target.id == BOT.user.id):
         await interaction.followup.send(
-            "⏳ انتظر 10 ثوانٍ بين كل استخدام!\n⏳ Please wait 10 seconds between uses!",
+            "❌ لا يمكن استخدام الفلاش على بوت!\n❌ You cannot use Flash on a bot!", ephemeral=True
+        )
+        return
+    guild = interaction.guild
+    if guild is None:
+        await interaction.followup.send(
+            "❌ هذا الأيتم متاح داخل السيرفر فقط!\n❌ This item can only be used in a server!",
             ephemeral=True,
         )
+        return
+    target_perms = getattr(target, "guild_permissions", None)
+    if guild.owner_id == target.id or (target_perms and target_perms.administrator):
+        await interaction.followup.send(
+            "❌ لا يمكنك استخدام الفلاش على الأدمن أو صاحب السيرفر!\n"
+            "❌ You cannot use Flash on an administrator or the server owner!",
+            ephemeral=True,
+        )
+        return
+    actor_top = getattr(user, "top_role", None)
+    target_top = getattr(target, "top_role", None)
+    if actor_top and target_top and actor_top <= target_top:
+        await interaction.followup.send(
+            "❌ لا يمكنك استخدام الفلاش على عضو رتبته أعلى أو مساوية لرتبتك!\n"
+            "❌ You cannot use Flash on a member with an equal or higher role!",
+            ephemeral=True,
+        )
+        return
+    bot_member = guild.me or guild.get_member(BOT.user.id) if BOT.user else None
+    if bot_member and target_top and bot_member.top_role <= target_top:
+        await interaction.followup.send(
+            "❌ رتبة البوت لا تسمح بكتم هذا العضو!\n"
+            "❌ The bot's role is too low to mute this member!",
+            ephemeral=True,
+        )
+        return
+    if not await ensure_user_registered(interaction):
         return
     econ_ban = await async_is_economy_banned(user.id)
     if econ_ban:
         await interaction.followup.send(
             f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}", ephemeral=True
         )
+        return
+    # Central, admin-configurable cooldown — checked BEFORE the item is consumed.
+    if not await check_item_cooldown(interaction, user.id, "flashbang_use"):
         return
 
     async with db_lock:
@@ -4225,6 +4814,8 @@ async def apply_flash(interaction: discord.Interaction, target: discord.Member):
                 "UPDATE users SET flashbang_count = flashbang_count - 1 WHERE user_id = $1",
                 user.id,
             )
+            # The item was successfully consumed (even if a shield blocked the effect).
+            await consume_item_cooldown(user.id, "flashbang_use")
             if blocked:
                 await async_log_action(
                     user.id, "FLASH_SHIELDED", f"فلاش على {target.name} تم صده بـ {shield_label}"
@@ -4345,11 +4936,8 @@ async def send_ghost_message(interaction: discord.Interaction, message: str,
             ephemeral=True,
         )
         return
-    if not await check_cooldown(interaction.user.id, 'ghost_use', 5):
-        await interaction.followup.send(
-            "⏳ انتظر 5 ثوانٍ بين كل استخدام!\n⏳ Please wait 5 seconds between uses!",
-            ephemeral=True,
-        )
+    # Central, admin-configurable cooldown — checked before the ghost item is consumed.
+    if not await check_item_cooldown(interaction, interaction.user.id, "ghost_use"):
         return
     econ_ban = await async_is_economy_banned(interaction.user.id)
     if econ_ban:
@@ -4372,6 +4960,9 @@ async def send_ghost_message(interaction: discord.Interaction, message: str,
                 "UPDATE users SET ghost_count = ghost_count - 1 WHERE user_id = $1",
                 interaction.user.id,
             )
+
+    # Recorded only after the ghost item was successfully consumed.
+    await consume_item_cooldown(interaction.user.id, "ghost_use")
 
     details = f"أرسل رسالة مجهولة: {message}"
     if media:
@@ -4965,10 +5556,16 @@ class UncleShamshonAnswerModal(discord.ui.Modal):
 SHOP_ITEMS_LIST = [
     'flashbang', 'shield', 'espresso_basic', 'espresso_pro',
     'ticket', 'ghost', 'lucky_arrow', 'time_freeze',
-    'advanced_shield', 'arrow_reflect',
+    'advanced_shield', 'arrow_reflect', 'protection_bundle',
     'smuggle_role', 'kamikaze_role', 'joker_role',
     'bladz_miner',
 ]
+
+# Bundle product — one charge, three items, one atomic database transaction.
+PROTECTION_BUNDLE_ITEMS = ("advanced_shield", "time_freeze", "ghost")
+PROTECTION_BUNDLE_COLUMNS = (
+    "advanced_shield_count", "time_freeze_count", "ghost_count",
+)
 
 DISCOUNT_GROUPS = [
     (0.7, [5, 10, 20]),
@@ -5051,13 +5648,17 @@ async def get_current_discount():
 # ==========================================
 
 class SmugglerBuyPanelSelect(discord.ui.Select):
-    def __init__(self):
+    def __init__(self, offers=None, prices=None):
+        item_keys = list(offers) if offers else list(SMUGGLER_ITEM_MAP.keys())
+        prices = prices or {}
         options = []
-        for item_key in SMUGGLER_ITEM_MAP.keys():
+        for item_key in item_keys:
             label = SMUGGLER_PANEL_LABELS.get(item_key, item_key)
+            if item_key in prices:
+                label = f"{label} — {prices[item_key]} BLZ"
             options.append(discord.SelectOption(label=label[:100], value=item_key))
         super().__init__(
-            placeholder="🛒 اختر أيتم للشراء بخصم 30% / Select an item to buy (30% off)...",
+            placeholder="🛒 اختر أيتم من عرض اليوم / Select today's item...",
             options=options[:25],
             min_values=1, max_values=1,
         )
@@ -5097,7 +5698,22 @@ class SmugglerBuyPanelSelect(discord.ui.Select):
 
         price_key, col_name = SMUGGLER_ITEM_MAP[item_key]
         base_price = await get_price(price_key)
-        buy_price = int(base_price * 0.70)
+        daily_price = await smuggler_offer_price(item_key)
+        if daily_price is None:
+            await send_smuggler_notification(
+                f"🤨 <@{interaction.user.id}>، هذا الأيتم مش ضمن عرض اليوم. شوف العرض الجديد في القناة. 😏"
+            )
+            return
+        limit_key = f"smuggler_{item_key}"
+        can_buy, purchased = await async_check_daily_purchase_limit(
+            interaction.user.id, limit_key, 1
+        )
+        if not can_buy:
+            await send_smuggler_notification(
+                f"📉 <@{interaction.user.id}>، وصلت للحد اليومي لـ **{item_key}** ({purchased}). بكره لك عرض جديد. 😉"
+            )
+            return
+        buy_price = daily_price
 
         async with db_lock:
             async with _db_pool.acquire() as conn:
@@ -5114,13 +5730,14 @@ class SmugglerBuyPanelSelect(discord.ui.Select):
                     f"UPDATE users SET balance = balance - $1, {col_name} = {col_name} + 1 WHERE user_id = $2",
                     buy_price, interaction.user.id,
                 )
+        await async_record_daily_purchase(interaction.user.id, limit_key, 1)
         await async_log_action(
             interaction.user.id, "SMUGGLER_PANEL_BUY",
-            f"Bought {item_key} for {buy_price} BLZ via Buy Panel (base={base_price}, 30% off)"
+            f"Bought {item_key} for {buy_price} BLZ via Buy Panel (base={base_price}, daily offer)"
         )
         await send_smuggler_notification(
             f"🕵️‍♂️ تمام! <@{interaction.user.id}> اشترى **{item_key}** بـ {buy_price} {COIN_EMOJI} "
-            f"(بدل {base_price}، خصم 30%). صفقة معتبرة. 😏"
+            f"(السعر الأساسي {base_price}). صفقة اليوم معتبرة. 😏"
         )
         try:
             await interaction.followup.send(
@@ -5133,9 +5750,9 @@ class SmugglerBuyPanelSelect(discord.ui.Select):
 
 
 class SmugglerBuyPanelView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, offers=None, prices=None):
         super().__init__(timeout=None)
-        self.add_item(SmugglerBuyPanelSelect())
+        self.add_item(SmugglerBuyPanelSelect(offers, prices))
 
 
 class SmugglerSellPanelSelect(discord.ui.Select):
@@ -5223,24 +5840,33 @@ class SmugglerSellPanelView(discord.ui.View):
         self.add_item(SmugglerSellPanelSelect())
 
 
-def _build_smuggler_buy_embed():
+def _build_smuggler_buy_embed(offers=None, prices=None):
+    prices = prices or {}
+    if offers:
+        stock_lines = "\n".join(
+            f"• {SMUGGLER_PANEL_LABELS.get(k, k)} — **{prices.get(k, '?')} {COIN_EMOJI}**"
+            for k in offers
+        )
+    else:
+        stock_lines = "—"
     embed = discord.Embed(
-        title="🕵️ The Smuggler — شراء الأيتمات بخصم 30% / Buy Store Items (30% off)",
+        title="🕵️ The Smuggler — عرض اليوم المتجدد / Daily Rotating Stock",
         description=(
             "**أهلاً بك في مخبأ المهرب! 🕵️‍♂️**\n\n"
-            "كل الأيتمات في القائمة بأسعار **مخفّضة 30%** عن المتجر العادي.\n"
-            "• اختر أيتم من القائمة لشراء نسخة واحدة.\n"
-            "• يتم الخصم فوراً من رصيدك.\n"
+            "**عروض اليوم / Today's offers:**\n"
+            f"{stock_lines}\n\n"
+            "• 3 عناصر عشوائية يومياً بأسعار متذبذبة (85%–115%).\n"
+            "• 2–3 وحدات لكل لاعب لكل أيتم يومياً.\n"
             "• الرتب غير متوفرة في هذا المخبأ.\n\n"
-            "*All items in the menu are **30% off** the normal store price.*\n"
+            "*3 random items daily, prices fluctuate 85%–115% of base.*\n"
             "• Select an item from the dropdown to buy 1 unit.\n"
-            "• Balance is charged instantly.\n"
+            "• Daily per-player limit: 2–3 units per item.\n"
             "• Roles are NOT sold here."
         ),
         color=discord.Color(WHITE_ACCENT),
     )
     embed.set_image(url="attachment://buy-image.png")
-    embed.set_footer(text="The Smuggler · Buy Panel · 30% OFF")
+    embed.set_footer(text="The Smuggler · Daily Stock · refreshes 00:00 UTC")
     return embed
 
 
@@ -5275,14 +5901,19 @@ async def _publish_smuggler_panels(channel: discord.TextChannel):
             except Exception:
                 pass
 
+    offers, prices = await get_smuggler_daily_offers()
     buy_file = None
-    buy_embed = _build_smuggler_buy_embed()
+    buy_embed = _build_smuggler_buy_embed(offers, prices)
     buy_image_path = os.path.join(BASE_DIR, "assets", "buy-image.png")
     if os.path.exists(buy_image_path):
         buy_file = discord.File(buy_image_path, filename="buy-image.png")
-        buy_msg = await channel.send(embed=buy_embed, view=SmugglerBuyPanelView(), file=buy_file)
+        buy_msg = await channel.send(
+            embed=buy_embed, view=SmugglerBuyPanelView(offers, prices), file=buy_file
+        )
     else:
-        buy_msg = await channel.send(embed=buy_embed, view=SmugglerBuyPanelView())
+        buy_msg = await channel.send(
+            embed=buy_embed, view=SmugglerBuyPanelView(offers, prices)
+        )
     await set_smuggler_buy_panel_id(buy_msg.id)
 
     sell_file = None
@@ -5294,6 +5925,7 @@ async def _publish_smuggler_panels(channel: discord.TextChannel):
     else:
         sell_msg = await channel.send(embed=sell_embed, view=SmugglerSellPanelView())
     await set_smuggler_sell_panel_id(sell_msg.id)
+    await set_config_str('smuggler_panel_date', _smuggler_today())
 
     return buy_msg, sell_msg
 
@@ -5418,6 +6050,7 @@ class ShopDropdown(discord.ui.Select):
         "kamikaze_role": "💣",
         "joker_role": "🦹",
         "bladz_miner": "⛏️",
+        "protection_bundle": "🎁",
     }
     ITEM_NAMES = {
         "flashbang": "Flashbang",
@@ -5434,6 +6067,7 @@ class ShopDropdown(discord.ui.Select):
         "kamikaze_role": "Kamikaze Role (Permanent)",
         "joker_role": "Joker Role (Permanent)",
         "bladz_miner": "BLADZ Miner",
+        "protection_bundle": "Protection Bundle (Adv Shield + Freeze + Ghost)",
     }
 
     def __init__(self, price_cache, discounted_prices):
@@ -5488,6 +6122,32 @@ class ShopDropdown(discord.ui.Select):
         )
         base_price = self.price_cache.get(item, 1000)
 
+        if item == "protection_bundle":
+            await interaction.response.defer(ephemeral=True)
+            view = ConfirmPurchaseView(
+                interaction.user.id, item, 1, discounted_price, is_bundle=True
+            )
+            price_display = (
+                f"{strike_text(str(base_price))} {COIN_EMOJI} → {discounted_price} {COIN_EMOJI} "
+                f"({discount_percent}% OFF) {DISCOUNT_EMOJI}"
+                if discount_percent > 0 else f"{base_price} {COIN_EMOJI}"
+            )
+            embed = discord.Embed(
+                title="🎁 تأكيد الحزمة / Confirm Bundle",
+                description=(
+                    "**Advanced Shield + Time Freeze + Ghost**\n"
+                    f"**السعر / Price:** {price_display}\n"
+                    "خصم واحد، ثلاثة أيتمات / One charge, three items."
+                ),
+                color=discord.Color(WHITE_ACCENT),
+            )
+            confirm_msg = await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            try:
+                asyncio.create_task(schedule_delete(confirm_msg, PURCHASE_CONFIRM_TTL_SECONDS))
+            except Exception as e:
+                print(f"[BundleConfirm] Failed to schedule auto-delete: {e}")
+            return
+
         if item in ROLE_SHOP_ITEMS:
             await interaction.response.defer(ephemeral=True)
             view = ConfirmPurchaseView(interaction.user.id, item, 1, discounted_price)
@@ -5514,12 +6174,13 @@ class ShopDropdown(discord.ui.Select):
 
 
 class ConfirmPurchaseView(discord.ui.View):
-    def __init__(self, user_id, item, quantity, total_price):
+    def __init__(self, user_id, item, quantity, total_price, is_bundle: bool = False):
         super().__init__(timeout=60)
         self.user_id = user_id
         self.item = item
         self.quantity = quantity
         self.total_price = total_price
+        self.is_bundle = is_bundle
         self.confirmed = False
 
     @discord.ui.button(label="✅ تأكيد / Confirm", style=discord.ButtonStyle.success)
@@ -5547,7 +6208,10 @@ class ConfirmPurchaseView(discord.ui.View):
                 await safe_delete_message(interaction.message)
         except Exception as e:
             print(f"[PurchaseConfirm] Failed to delete confirmation on confirm: {e}")
-        await process_shop_purchase_execute(interaction, self.item, self.quantity, self.total_price)
+        if self.is_bundle:
+            await process_bundle_purchase_execute(interaction, self.total_price)
+        else:
+            await process_shop_purchase_execute(interaction, self.item, self.quantity, self.total_price)
 
     @discord.ui.button(label="❌ إلغاء / Cancel", style=discord.ButtonStyle.danger)
     async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -5851,6 +6515,84 @@ async def process_shop_purchase_execute(interaction, item, quantity, total_price
             await safe_delete_message(result_msg)
 
         asyncio.create_task(delete_result())
+
+
+async def process_bundle_purchase_execute(interaction, total_price):
+    """Atomically charge once and grant all three protection-bundle items."""
+    limit = await get_daily_limit("protection_bundle")
+    async with db_lock:
+        async with _db_pool.acquire() as conn:
+            async with conn.transaction():
+                if limit is not None and limit > 0:
+                    today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+                    row = await conn.fetchrow(
+                        "SELECT purchased_today, last_purchase_date FROM user_daily_limits "
+                        "WHERE user_id = $1 AND item_type = $2 FOR UPDATE",
+                        interaction.user.id, "protection_bundle",
+                    )
+                    purchased = row['purchased_today'] if row and row['last_purchase_date'] == today else 0
+                    if purchased + 1 > limit:
+                        await interaction.followup.send(
+                            f"❌ لقد تجاوزت الحد اليومي للحزمة! (الحد: {limit})\n"
+                            f"❌ You exceeded the daily limit for the bundle! (limit: {limit})",
+                            ephemeral=True,
+                        )
+                        return
+                row = await conn.fetchrow(
+                    "SELECT balance FROM users WHERE user_id = $1 FOR UPDATE", interaction.user.id
+                )
+                bal = row['balance'] if row else 1000
+                if bal < total_price:
+                    await interaction.followup.send(
+                        f"❌ رصيدك غير كافٍ! تحتاج {total_price} {COIN_EMOJI}.\n"
+                        f"❌ Insufficient balance! Need {total_price} {COIN_EMOJI}.",
+                        ephemeral=True,
+                    )
+                    return
+                await conn.execute(
+                    "UPDATE users SET balance = balance - $1 WHERE user_id = $2",
+                    total_price, interaction.user.id,
+                )
+                await conn.execute(
+                    "UPDATE users SET total_spent = total_spent + $1 WHERE user_id = $2",
+                    total_price, interaction.user.id,
+                )
+                for col in PROTECTION_BUNDLE_COLUMNS:
+                    await conn.execute(
+                        f"UPDATE users SET {col} = {col} + 1 WHERE user_id = $1",
+                        interaction.user.id,
+                    )
+                if limit is not None and limit > 0:
+                    today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+                    await conn.execute(
+                        """
+                        INSERT INTO user_daily_limits (user_id, item_type, purchased_today, last_purchase_date)
+                        VALUES ($1, $2, $3, $4)
+                        ON CONFLICT (user_id, item_type) DO UPDATE SET
+                            purchased_today = user_daily_limits.purchased_today + EXCLUDED.purchased_today,
+                            last_purchase_date = EXCLUDED.last_purchase_date
+                        """,
+                        interaction.user.id, "protection_bundle", 1, today,
+                    )
+
+    await async_log_action(
+        interaction.user.id, "BUY_SHOP",
+        f"اشترى 1x Protection Bundle (Advanced Shield + Time Freeze + Ghost) بمبلغ {total_price}",
+    )
+    await check_and_update_buyer_role(interaction.user)
+    await update_daily_task_progress(interaction.user.id, "shop", 1)
+    result_msg = await interaction.followup.send(
+        f"🎁 تم شراء حزمة الحماية! حصلت على: Advanced Shield + Time Freeze + Ghost.\n"
+        f"🎁 Protection Bundle purchased! You received: Advanced Shield + Time Freeze + Ghost.\n"
+        f"💰 الخصم مرة واحدة / Single charge: {total_price} {COIN_EMOJI}",
+        ephemeral=True,
+    )
+
+    async def delete_result():
+        await asyncio.sleep(5)
+        await safe_delete_message(result_msg)
+
+    asyncio.create_task(delete_result())
 
 
 # ==========================================
@@ -6840,15 +7582,7 @@ async def complete_daily_task(user_id):
             )
             return
 
-        bonus_awarded = []
-        for reward_key, probability, label in TASK_BONUS_ROLLS:
-            if random.random() < probability:
-                if reward_key == "coin_fixed":
-                    continue
-                granted = await _grant_bonus_reward(user_id, reward_key)
-                if granted:
-                    bonus_awarded.append(f"{label}")
-
+        # Bonus reward rolls are permanently disabled — only the base task reward is granted.
         if reward_type == "blz":
             async with db_lock:
                 await async_update_balance(user_id, reward_value, "Daily Task Reward")
@@ -6875,7 +7609,6 @@ async def complete_daily_task(user_id):
             f"{reward_value} coins" if reward_type == "blz"
             else f"{reward_type} x{reward_value}"
         )
-        bonus_display = ", ".join(bonus_awarded) if bonus_awarded else "none"
         log_details = (
             f"Member: {uname} ({user_id})\n"
             f"Task ID: {task_id}\n"
@@ -6884,7 +7617,7 @@ async def complete_daily_task(user_id):
             f"Requirement: {required}\n"
             f"Progress: {progress}/{required}\n"
             f"Base Reward: {base_reward_display}\n"
-            f"Bonus Rewards: {bonus_display}\n"
+            f"Bonus Rewards: none (disabled)\n"
             f"Break Used: No\n"
             f"Timestamp: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}"
         )
@@ -6904,15 +7637,11 @@ async def complete_daily_task(user_id):
             qty = 1 if reward_type == "ticket" else (2 if reward_type == "ticket_x2" else 3)
             reward_display = f"{qty}x {reward_type}"
 
-        bonus_line = ""
-        if bonus_awarded:
-            bonus_line = "\n🎁 Bonus: " + ", ".join(bonus_awarded) + "\n"
-
         embed = discord.Embed(
             title="🎉 **أكملت مهمتك اليومية!** / **Daily Task Completed!**",
             description=(
-                f"🎉 **أكملت مهمتك اليومية!**\n\nالمهمة: {task_name}\nالمكافأة: {reward_display}\n{bonus_line}\n"
-                f"🎉 **Daily Task Completed!**\n\nTask: {task_name}\nReward: {reward_display}\n{bonus_line}"
+                f"🎉 **أكملت مهمتك اليومية!**\n\nالمهمة: {task_name}\nالمكافأة: {reward_display}\n"
+                f"🎉 **Daily Task Completed!**\n\nTask: {task_name}\nReward: {reward_display}"
             ),
             color=discord.Color.green(),
         )
@@ -6924,62 +7653,8 @@ async def complete_daily_task(user_id):
         print(f"[Daily Tasks] Completion error: {e}")
 
 
-async def _grant_bonus_reward(user_id: int, reward_key: str) -> bool:
-    try:
-        async with db_lock:
-            async with _db_pool.acquire() as conn:
-                if reward_key == "ticket_x2":
-                    await conn.execute(
-                        "UPDATE users SET ticket_count = ticket_count + 2 WHERE user_id = $1",
-                        user_id,
-                    )
-                    return True
-                if reward_key == "ghost":
-                    await conn.execute(
-                        "UPDATE users SET ghost_count = ghost_count + 1 WHERE user_id = $1",
-                        user_id,
-                    )
-                    return True
-                if reward_key == "time_freeze":
-                    await conn.execute(
-                        "UPDATE users SET time_freeze_count = time_freeze_count + 1 WHERE user_id = $1",
-                        user_id,
-                    )
-                    return True
-                if reward_key == "lucky_arrow":
-                    await conn.execute(
-                        "UPDATE users SET lucky_arrow_count = lucky_arrow_count + 1 WHERE user_id = $1",
-                        user_id,
-                    )
-                    return True
-                if reward_key == "arrow_reflect":
-                    await conn.execute(
-                        "UPDATE users SET arrow_reflect_count = arrow_reflect_count + 1 WHERE user_id = $1",
-                        user_id,
-                    )
-                    return True
-                if reward_key == "espresso_basic":
-                    await conn.execute(
-                        "UPDATE users SET espresso_count = espresso_count + 1 WHERE user_id = $1",
-                        user_id,
-                    )
-                    return True
-                if reward_key == "flashbang":
-                    await conn.execute(
-                        "UPDATE users SET flashbang_count = flashbang_count + 1 WHERE user_id = $1",
-                        user_id,
-                    )
-                    return True
-                if reward_key == "shield":
-                    await conn.execute(
-                        "UPDATE users SET shield_count = shield_count + 1 WHERE user_id = $1",
-                        user_id,
-                    )
-                    return True
-        return False
-    except Exception as e:
-        print(f"[Task Bonus] Grant failed for {reward_key}: {e}")
-        return False
+# _grant_bonus_reward() was intentionally removed together with the daily-task
+# bonus rolls. No caller remains; base rewards are granted in complete_daily_task().
 
 
 # ==========================================
@@ -7129,12 +7804,8 @@ class ItemsSubMenuView(discord.ui.View):
         if await self._shop_banned_guard(interaction):
             return
         await interaction.response.defer(ephemeral=True)
-        if not await check_cooldown(interaction.user.id, 'case', 2):
-            await interaction.followup.send(
-                "⏳ رجاءً انتظر 2 ثانية قبل إعادة استخدام هذه الميزة.\n"
-                "⏳ Please wait 2 seconds before using this feature again.",
-                ephemeral=True,
-            )
+        # Central, admin-configurable cooldown — checked before any balance change.
+        if not await check_item_cooldown(interaction, interaction.user.id, "lucky_box"):
             return
         econ_ban = await async_is_economy_banned(interaction.user.id)
         if econ_ban:
@@ -7161,6 +7832,8 @@ class ItemsSubMenuView(discord.ui.View):
                     "UPDATE users SET balance = balance - $1 WHERE user_id = $2",
                     price, interaction.user.id,
                 )
+        # Recorded only after the box was paid for successfully.
+        await consume_item_cooldown(interaction.user.id, "lucky_box")
         await update_daily_task_progress(interaction.user.id, "luckybox", 1)
 
         opening_msg = await interaction.followup.send(
@@ -7487,6 +8160,152 @@ def check_in_memory_cooldown(user_id, action, seconds):
         return False
     COOLDOWNS[key] = now
     return True
+
+
+# ==========================================
+# Central item cooldowns (admin-configurable)
+# ==========================================
+# Defaults are used only when no `cooldown_<action>` row exists in `config`.
+# The admin command /cooldowns writes `cooldown_<action>`; value 0 disables it.
+
+ITEM_COOLDOWN_DEFAULTS = {
+    "bomber_power": 86400,        # /explode — once per 24h
+    "name_change_power": 86400,   # /troll — once per 24h
+    "flashbang_use": 60,
+    "ghost_use": 30,
+    "espresso_use": 300,
+    "lucky_arrow": 300,
+    "time_freeze": 300,
+    "shield_use": 600,          # preserves the former gift-shield 10-minute cooldown
+    "lucky_ticket": 60,
+    "lucky_box": 2,
+}
+
+ITEM_COOLDOWN_LABELS = {
+    "bomber_power": "💣 تفجير الغرفة / Bomber Explosion",
+    "name_change_power": "🦹 تغيير الأسماء / Name Change",
+    "flashbang_use": "💥 Flashbang",
+    "ghost_use": "👻 Ghost",
+    "espresso_use": "☕ Espresso",
+    "lucky_arrow": "🎯 Lucky Arrow",
+    "time_freeze": "⏳ Time Freeze",
+    "shield_use": "🛡️ Shield / Gift Shield",
+    "lucky_ticket": "🎰 Lucky Ticket",
+    "lucky_box": "🎁 Lucky Box",
+}
+
+ITEM_COOLDOWN_ORDER = [
+    "bomber_power",
+    "name_change_power",
+    "flashbang_use",
+    "ghost_use",
+    "espresso_use",
+    "lucky_arrow",
+    "time_freeze",
+    "shield_use",
+    "lucky_ticket",
+    "lucky_box",
+]
+
+
+def _format_cooldown_remaining(seconds: int) -> str:
+    seconds = int(max(0, seconds))
+    if seconds >= 3600:
+        hours, rem = divmod(seconds, 3600)
+        minutes = rem // 60
+        return f"{hours} س {minutes} د / {hours}h {minutes}m"
+    if seconds >= 60:
+        minutes, secs = divmod(seconds, 60)
+        return f"{minutes} د {secs} ث / {minutes}m {secs}s"
+    return f"{seconds} ث / {seconds}s"
+
+
+async def get_config_int_optional(key_name: str):
+    """Return config value_int or None when the key does not exist."""
+    async with _db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT value_int FROM config WHERE key = $1", key_name
+        )
+        return row['value_int'] if row else None
+
+
+async def get_item_cooldown_seconds(action: str) -> int:
+    configured = await get_config_int_optional(f"cooldown_{action}")
+    if configured is None:
+        return int(ITEM_COOLDOWN_DEFAULTS.get(action, 0))
+    try:
+        return max(0, int(configured))
+    except (TypeError, ValueError):
+        return int(ITEM_COOLDOWN_DEFAULTS.get(action, 0))
+
+
+async def get_item_cooldown_remaining(user_id: int, action: str) -> int:
+    if await get_item_cooldown_seconds(action) <= 0:
+        return 0
+    try:
+        async with _db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT expire_time FROM cooldowns WHERE user_id = $1 AND action = $2",
+                user_id, action,
+            )
+        if not row or row['expire_time'] is None:
+            return 0
+        return max(0, int(row['expire_time'] - time.time()))
+    except Exception as exc:
+        print(f"[Cooldown] Read failed for {action}/{user_id}: {exc}")
+        return 0
+
+
+async def _notify_cooldown(target, text: str):
+    """Works with discord.Interaction or with a plain send callable (ctx.send)."""
+    if hasattr(target, "response") and hasattr(target, "followup"):
+        try:
+            if target.response.is_done():
+                await target.followup.send(text, ephemeral=True)
+            else:
+                await target.response.send_message(text, ephemeral=True)
+            return
+        except Exception:
+            pass
+    try:
+        await target(text)
+    except TypeError:
+        await target.send(text)
+
+
+async def check_item_cooldown(target, user_id: int, action: str) -> bool:
+    """Return True when the user may use the item now. Sends a clear message otherwise."""
+    remaining = await get_item_cooldown_remaining(user_id, action)
+    if remaining <= 0:
+        return True
+    label = ITEM_COOLDOWN_LABELS.get(action, action)
+    human = _format_cooldown_remaining(remaining)
+    await _notify_cooldown(
+        target,
+        f"⏳ {label}: متبقٍ **{human}** قبل الاستخدام التالي.\n"
+        f"⏳ {label}: **{human}** remaining before the next use.",
+    )
+    return False
+
+
+async def consume_item_cooldown(user_id: int, action: str):
+    """Record the cooldown only after the item was actually used successfully."""
+    seconds = await get_item_cooldown_seconds(action)
+    if seconds <= 0:
+        return
+    expire = time.time() + seconds
+    try:
+        async with _db_pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO cooldowns (user_id, action, expire_time)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (user_id, action) DO UPDATE SET expire_time = EXCLUDED.expire_time
+                """,
+                user_id, action, expire,
+            )
+    except Exception as exc:
+        print(f"[Cooldown] Store failed for {action}/{user_id}: {exc}")
 
 
 async def has_espresso_multiplier(user_id):
@@ -8758,6 +9577,8 @@ async def explode_logic(user, guild, send_func):
         if not user.voice or not user.voice.channel:
             await send_func("❌ يجب أن تكون في غرفة صوتية!\n❌ You must be in a voice channel!")
             return
+        if not await check_item_cooldown(send_func, user.id, "bomber_power"):
+            return
         voice_channel = user.voice.channel
         members_to_kick = list(voice_channel.members)
         await conn.execute(
@@ -8776,6 +9597,8 @@ async def explode_logic(user, guild, send_func):
         except Exception:
             pass
     await async_log_action(user.id, "KAMIKAZE_EXPLODE", f"فجر الغرفة {voice_channel.name}")
+    # 24h central cooldown recorded only after the explosion was executed.
+    await consume_item_cooldown(user.id, "bomber_power")
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT kamikaze_uses FROM users WHERE user_id = $1", user.id
@@ -8829,6 +9652,9 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply, channel
     econ_ban = await async_is_economy_banned(actor.id)
     if econ_ban:
         await reply(f"❌ محظور اقتصادياً: {econ_ban}\n❌ Economy banned: {econ_ban}")
+        return
+
+    if not await check_item_cooldown(reply, actor.id, "name_change_power"):
         return
 
     async with _db_pool.acquire() as conn:
@@ -8893,6 +9719,7 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply, channel
                 "UPDATE users SET joker_trolls = joker_trolls - 1 WHERE user_id = $1", actor.id
             )
             trolls_left -= 1
+            await consume_item_cooldown(actor.id, "name_change_power")
             await send_panel(
                 channel,
                 content=(
@@ -9042,7 +9869,21 @@ async def slash_smuggler_buy(interaction: discord.Interaction, item: app_command
 
     price_key, col_name = SMUGGLER_ITEM_MAP[item_key]
     base_price = await get_price(price_key)
-    discounted_price = int(base_price * 0.70)
+    discounted_price = await smuggler_offer_price(item_key)
+    if discounted_price is None:
+        await send_smuggler_notification(
+            f"🤨 <@{interaction.user.id}>، هذا الأيتم مش ضمن عرض اليوم. شوف العرض الجديد في القناة. 😏"
+        )
+        return
+    limit_key = f"smuggler_{item_key}"
+    can_buy, purchased = await async_check_daily_purchase_limit(
+        interaction.user.id, limit_key, 1
+    )
+    if not can_buy:
+        await send_smuggler_notification(
+            f"📉 <@{interaction.user.id}>، وصلت للحد اليومي لـ **{item_key}** ({purchased}). بكره لك عرض جديد. 😉"
+        )
+        return
 
     async with db_lock:
         async with _db_pool.acquire() as conn:
@@ -9059,7 +9900,11 @@ async def slash_smuggler_buy(interaction: discord.Interaction, item: app_command
                 f"UPDATE users SET balance = balance - $1, {col_name} = {col_name} + 1 WHERE user_id = $2",
                 discounted_price, interaction.user.id,
             )
-    await async_log_action(interaction.user.id, "SMUGGLE_BUY", f"اشترى {item_key} بـ {discounted_price}")
+    await async_record_daily_purchase(interaction.user.id, limit_key, 1)
+    await async_log_action(
+        interaction.user.id, "SMUGGLE_BUY",
+        f"اشترى {item_key} بـ {discounted_price} (عرض اليوم، أساس {base_price})"
+    )
     await send_smuggler_notification(
         f"🕵️‍♂️ عجب! <@{interaction.user.id}> اشترى **{item_key}** بـ {discounted_price} {COIN_EMOJI}. رفعت رصيدك يا كبير. 😏"
     )
@@ -9136,6 +9981,235 @@ async def is_admin_interaction(interaction: discord.Interaction) -> bool:
         )
         return False
     return True
+
+
+async def _build_cooldowns_embed() -> discord.Embed:
+    overrides = {}
+    counts = {}
+    try:
+        async with _db_pool.acquire() as conn:
+            cfg_rows = await conn.fetch(
+                "SELECT key, value_int FROM config WHERE key LIKE 'cooldown_%'"
+            )
+            cnt_rows = await conn.fetch(
+                "SELECT action, COUNT(*) AS c FROM cooldowns WHERE expire_time > $1 GROUP BY action",
+                time.time(),
+            )
+        for row in cfg_rows:
+            overrides[row['key'][len('cooldown_'):]] = row['value_int']
+        for row in cnt_rows:
+            counts[row['action']] = row['c']
+    except Exception as exc:
+        print(f"[Cooldowns] Failed to build admin embed: {exc}")
+
+    lines = []
+    for action in ITEM_COOLDOWN_ORDER:
+        label = ITEM_COOLDOWN_LABELS.get(action, action)
+        if action in overrides:
+            seconds = int(overrides[action] or 0)
+            source = "مخصص / custom"
+        else:
+            seconds = int(ITEM_COOLDOWN_DEFAULTS.get(action, 0))
+            source = "افتراضي / default"
+        if seconds <= 0:
+            value = "معطّل / disabled"
+        else:
+            value = _format_cooldown_remaining(seconds)
+        active = counts.get(action, 0)
+        lines.append(f"• {label} — **{value}** ({source}) · مستخدمون نشطون: **{active}**")
+
+    embed = discord.Embed(
+        title="⏱️ إدارة كولداونات الأيتمات / Item Cooldown Manager",
+        description=(
+            "اختر أيتمًا من القائمة ثم استخدم الأزرار.\n"
+            "• **تعديل**: تحديد الثواني (0 = تعطيل).\n"
+            "• **تعطيل**: إيقاف الكولداون فورًا.\n"
+            "• **تصفير الكل**: مسح المؤقتات النشطة لهذا الأيتم.\n"
+            "• **تصفير مستخدم**: مسح مؤقت مستخدم محدد لهذا الأيتم.\n\n"
+            "*Select an item, then use the buttons. 0 = disabled.*"
+        ),
+        color=discord.Color(WHITE_ACCENT),
+    )
+    embed.add_field(name="الإعدادات الحالية / Current settings", value="\n".join(lines), inline=False)
+    embed.set_footer(text="Blade X · Cooldowns · Admin only")
+    return embed
+
+
+class CooldownSecondsModal(discord.ui.Modal):
+    def __init__(self, action: str, current_seconds: int, panel: "CooldownAdminView"):
+        super().__init__(title="⏱️ Set cooldown seconds")
+        self.action = action
+        self.panel = panel
+        self.seconds_input = discord.ui.TextInput(
+            label="Seconds (0 = disabled)",
+            default=str(int(current_seconds)),
+            max_length=9,
+            required=True,
+        )
+        self.add_item(self.seconds_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await is_admin_interaction(interaction):
+            return
+        try:
+            seconds = int(self.seconds_input.value.strip())
+            if seconds < 0 or seconds > 30 * 24 * 3600:
+                raise ValueError
+        except (TypeError, ValueError):
+            await interaction.response.send_message(
+                "❌ قيمة غير صحيحة. استخدم رقمًا بين 0 و2592000 ثانية.\n"
+                "❌ Invalid value. Use 0–2592000 seconds.",
+                ephemeral=True,
+            )
+            return
+        await async_set_config_int(f"cooldown_{self.action}", seconds)
+        await async_log_action(
+            interaction.user.id, "COOLDOWN_CONFIG_SET",
+            f"{self.action} = {seconds}s",
+        )
+        try:
+            await interaction.response.edit_message(embed=await _build_cooldowns_embed(), view=self.panel)
+        except Exception:
+            await interaction.response.send_message(
+                f"✅ تم ضبط {ITEM_COOLDOWN_LABELS.get(self.action, self.action)} على {seconds} ثانية.\n"
+                f"✅ {self.action} cooldown set to {seconds}s.",
+                ephemeral=True,
+            )
+
+
+class CooldownResetUserModal(discord.ui.Modal):
+    def __init__(self, action: str, panel: "CooldownAdminView"):
+        super().__init__(title="♻️ Reset cooldown for one user")
+        self.action = action
+        self.panel = panel
+        self.user_input = discord.ui.TextInput(
+            label="User ID / آيدي المستخدم", max_length=25, required=True
+        )
+        self.add_item(self.user_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await is_admin_interaction(interaction):
+            return
+        try:
+            user_id = int(self.user_input.value.strip())
+        except (TypeError, ValueError):
+            await interaction.response.send_message(
+                "❌ آيدي غير صحيح.\n❌ Invalid user ID.", ephemeral=True
+            )
+            return
+        try:
+            async with _db_pool.acquire() as conn:
+                result = await conn.execute(
+                    "DELETE FROM cooldowns WHERE user_id = $1 AND action = $2",
+                    user_id, self.action,
+                )
+        except Exception as exc:
+            await interaction.response.send_message(
+                f"❌ فشل التصفير: {exc}\n❌ Reset failed: {exc}", ephemeral=True
+            )
+            return
+        await async_log_action(
+            interaction.user.id, "COOLDOWN_RESET_USER",
+            f"{self.action} for user {user_id} ({result})",
+        )
+        try:
+            await interaction.response.edit_message(embed=await _build_cooldowns_embed(), view=self.panel)
+        except Exception:
+            await interaction.response.send_message(
+                f"✅ تم تصفير كولداون {self.action} للمستخدم {user_id}.\n"
+                f"✅ Reset {self.action} for {user_id}.",
+                ephemeral=True,
+            )
+
+
+class CooldownAdminView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+        self.selected = ITEM_COOLDOWN_ORDER[0]
+        options = [
+            discord.SelectOption(
+                label=ITEM_COOLDOWN_LABELS.get(action, action)[:100],
+                value=action,
+                default=(action == self.selected),
+            )
+            for action in ITEM_COOLDOWN_ORDER
+        ]
+        self.action_select = discord.ui.Select(
+            placeholder="⏱️ اختر أيتمًا / Select an item",
+            options=options,
+            min_values=1,
+            max_values=1,
+        )
+        self.action_select.callback = self._on_select
+        self.add_item(self.action_select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "❌ هذه اللوحة ليست لك.\n❌ This panel is not yours.", ephemeral=True
+            )
+            return False
+        return await is_admin_interaction(interaction)
+
+    async def _on_select(self, interaction: discord.Interaction):
+        self.selected = self.action_select.values[0]
+        for option in self.action_select.options:
+            option.default = (option.value == self.selected)
+        await interaction.response.edit_message(embed=await _build_cooldowns_embed(), view=self)
+
+    @discord.ui.button(label="✏️ تعديل / Set", style=discord.ButtonStyle.primary)
+    async def set_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        current = await get_item_cooldown_seconds(self.selected)
+        await interaction.response.send_modal(
+            CooldownSecondsModal(self.selected, current, self)
+        )
+
+    @discord.ui.button(label="🚫 تعطيل / Disable", style=discord.ButtonStyle.danger)
+    async def disable_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await async_set_config_int(f"cooldown_{self.selected}", 0)
+        await async_log_action(
+            interaction.user.id, "COOLDOWN_CONFIG_DISABLE", self.selected
+        )
+        await interaction.response.edit_message(embed=await _build_cooldowns_embed(), view=self)
+
+    @discord.ui.button(label="♻️ تصفير الكل / Reset all", style=discord.ButtonStyle.secondary)
+    async def reset_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            async with _db_pool.acquire() as conn:
+                result = await conn.execute(
+                    "DELETE FROM cooldowns WHERE action = $1", self.selected
+                )
+        except Exception as exc:
+            await interaction.response.send_message(
+                f"❌ فشل التصفير: {exc}\n❌ Reset failed: {exc}", ephemeral=True
+            )
+            return
+        await async_log_action(
+            interaction.user.id, "COOLDOWN_RESET_ALL", f"{self.selected} ({result})"
+        )
+        await interaction.response.edit_message(embed=await _build_cooldowns_embed(), view=self)
+
+    @discord.ui.button(label="👤 تصفير مستخدم / Reset user", style=discord.ButtonStyle.secondary)
+    async def reset_user_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(
+            CooldownResetUserModal(self.selected, self)
+        )
+
+
+@BOT.tree.command(
+    name="cooldowns",
+    description="إدارة كولداونات الأيتمات (Admin only) / Manage item cooldowns",
+)
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def slash_cooldowns(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
+    view = CooldownAdminView(interaction.user.id)
+    await interaction.response.send_message(
+        embed=await _build_cooldowns_embed(), view=view, ephemeral=True
+    )
 
 
 async def clear_stale_guild_commands() -> list:
@@ -9386,13 +10460,23 @@ async def slash_commands_channel(interaction: discord.Interaction, channel: disc
 )
 async def slash_trade(
     interaction: discord.Interaction,
-    target: discord.Member,
-    requested_item: app_commands.Choice[str],
-    quantity: int,
-    offer: app_commands.Choice[str],
+    target: discord.Member = None,
+    requested_item: app_commands.Choice[str] = None,
+    quantity: int = None,
+    offer: app_commands.Choice[str] = None,
     offer_quantity: int = 1,
 ):
     if not await ensure_user_registered(interaction):
+        return
+    # No arguments → modern ephemeral builder. With arguments → legacy flow unchanged.
+    if target is None or requested_item is None or quantity is None or offer is None:
+        view = TradePanelView(
+            interaction.user.id,
+            interaction.guild.id if interaction.guild else None,
+        )
+        await interaction.response.send_message(
+            embed=_trade_panel_build_embed(view), view=view, ephemeral=True
+        )
         return
     await interaction.response.defer(ephemeral=True)
 
@@ -11675,6 +12759,8 @@ async def on_ready():
         miner_production_loop.start()
     if not events_auto_expire_loop.is_running():
         events_auto_expire_loop.start()
+    if not smuggler_daily_loop.is_running():
+        smuggler_daily_loop.start()
     try:
         await _restore_event_views()
     except Exception as e:
@@ -11722,7 +12808,7 @@ async def on_ready():
         "Uncle Samson Fix, Admin/Bot-Targetable Gameplay (hierarchy-agnostic), "
         "Smuggler Slash /buy /sell + Webhook (env) + 600s auto-delete, "
         "Smuggler Buy/Sell Panels (30%/50%), Warrior Break Feature (15% default) "
-        "+ /task-break-rate, Balanced Daily Tasks + Bonus Rolls + Detailed Logs, "
+        "+ /task-break-rate, Balanced Daily Tasks (base rewards only) + Detailed Logs, "
         "Components V2 Compatibility Layer, White Accent Default, "
         "/emoji Registry Command, Exact Shield Rules (1 Flash / 2 Flash+1 Joker), "
         "Durable Managed Role Expiry, Warrior's Rest Exclusivity, "
