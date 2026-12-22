@@ -426,6 +426,22 @@ async def init_db():
             CREATE INDEX IF NOT EXISTS idx_mwr_status
             ON member_wipe_reports (status, id)
         """)
+        # Round 13: manual wipes share the same engine/tables as automatic ones.
+        # member_wipe_runs.period_id is the wipe_id (positive = automatic period,
+        # negative = manual wipe). Additive columns only; existing rows are kept.
+        for _col_sql in [
+            "ALTER TABLE member_wipe_runs ADD COLUMN IF NOT EXISTS mode TEXT DEFAULT 'auto'",
+            "ALTER TABLE member_wipe_runs ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'completed'",
+            "ALTER TABLE member_wipe_runs ADD COLUMN IF NOT EXISTS created_by BIGINT",
+            "ALTER TABLE member_wipe_runs ADD COLUMN IF NOT EXISTS source_period_id BIGINT",
+            "ALTER TABLE member_wipe_runs ADD COLUMN IF NOT EXISTS period_start TIMESTAMP",
+            "ALTER TABLE member_wipe_runs ADD COLUMN IF NOT EXISTS period_end TIMESTAMP",
+            "ALTER TABLE member_wipe_runs ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP",
+        ]:
+            try:
+                await conn.execute(_col_sql)
+            except Exception as _exc:
+                print(f"[DB Migration] member_wipe_runs: {_exc}")
         _mw_now = datetime.now(timezone.utc).replace(tzinfo=None)
         await conn.execute(
             """
@@ -8715,81 +8731,376 @@ async def deliver_member_wipe_reports():
                 )
 
 
-async def run_member_wipe_if_due() -> bool:
-    """Close the period exactly once: save every report first, then reset stats.
-    The single-row FOR UPDATE lock serialises multiple bot instances."""
+MEMBER_WIPE_BATCH_SIZE = 100
+
+
+def wipe_unix_timestamp(next_wipe_at) -> int:
+    """Convert the stored naive-UTC wipe date to a Discord <t:...:R> timestamp."""
+    dt = next_wipe_at
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
+async def wipe_countdown_markup() -> str:
+    period = await get_member_stats_period()
+    if not period or not period['next_wipe_at']:
+        return "غير معروف / unknown"
+    return f"<t:{wipe_unix_timestamp(period['next_wipe_at'])}:R>"
+
+
+async def get_running_wipe():
+    async with _db_pool.acquire() as conn:
+        return await conn.fetchrow(
+            "SELECT period_id, mode, created_by FROM member_wipe_runs "
+            "WHERE status = 'running' ORDER BY started_at DESC LIMIT 1"
+        )
+
+
+async def start_member_wipe(mode: str, created_by: int = None, resume: bool = False):
+    """Claim (or resume) one wipe. Returns its wipe_id, or None when another is busy.
+
+    `wipe_id` is `member_wipe_runs.period_id`: the stats period id for automatic
+    wipes, and a unique negative id for manual wipes (so both share the same
+    reports/retry engine without collisions)."""
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     async with _db_pool.acquire() as conn:
         async with conn.transaction():
             period = await conn.fetchrow(
-                "SELECT period_id, next_wipe_at FROM member_stats_period "
+                "SELECT period_id, started_at FROM member_stats_period "
                 "WHERE id = TRUE FOR UPDATE"
             )
-            if not period or period['next_wipe_at'] > now:
-                return False
-            period_id = period['period_id']
-            next_wipe = now + timedelta(days=MEMBER_WIPE_INTERVAL_DAYS)
-            claimed = await conn.fetchval(
-                "INSERT INTO member_wipe_runs (period_id) VALUES ($1) "
-                "ON CONFLICT (period_id) DO NOTHING RETURNING period_id",
-                period_id,
+            if not period:
+                return None
+            running = await conn.fetchrow(
+                "SELECT period_id FROM member_wipe_runs WHERE status = 'running' "
+                "ORDER BY started_at DESC LIMIT 1"
             )
-            if claimed is None:
-                await conn.execute(
-                    "UPDATE member_stats_period SET next_wipe_at = $1 WHERE id = TRUE",
-                    next_wipe,
+            if running:
+                if not resume:
+                    return None
+                return running['period_id']
+            wipe_id = period['period_id'] if mode == 'auto' else -int(now.timestamp() * 1000)
+            await conn.execute(
+                """
+                INSERT INTO member_wipe_runs
+                    (period_id, started_at, mode, status, created_by,
+                     source_period_id, period_start, period_end, claimed_at)
+                VALUES ($1, $2, $3, 'running', $4, $5, $6, $2, $2)
+                ON CONFLICT (period_id) DO NOTHING
+                """,
+                wipe_id, now, mode, created_by, period['period_id'], period['started_at'],
+            )
+            row = await conn.fetchrow(
+                "SELECT status FROM member_wipe_runs WHERE period_id = $1", wipe_id
+            )
+            if not row or row['status'] != 'running':
+                return None
+            print(f"[MemberWipe] Started {mode} wipe {wipe_id}.")
+            return wipe_id
+
+
+async def process_member_wipe(wipe_id: int) -> int:
+    """Create every member report first, then reset that member's period stats.
+    Each batch is one transaction, so a crash never loses or double-resets a user."""
+    weights = await get_member_score_weights()
+    processed = 0
+    while True:
+        async with _db_pool.acquire() as conn:
+            async with conn.transaction():
+                run = await conn.fetchrow(
+                    "SELECT source_period_id, period_start, period_end "
+                    "FROM member_wipe_runs WHERE period_id = $1 AND status = 'running' "
+                    "FOR UPDATE",
+                    wipe_id,
                 )
-                return False
-            weights = await get_member_score_weights()
-            rows = await conn.fetch(
-                "SELECT * FROM member_activity_stats WHERE period_id = $1", period_id
-            )
-            period_start = datetime.fromtimestamp(period_id, timezone.utc).strftime('%Y-%m-%d')
-            period_end = now.strftime('%Y-%m-%d')
-            queued = 0
-            for row in rows:
-                payload = {
-                    "coins": row['coins_earned'],
-                    "actions": row['actions_count'],
-                    "tasks": row['tasks_completed'],
-                    "messages": row['messages_count'],
-                    "images": row['images_count'],
-                    "videos": row['videos_count'],
-                    "media": row['images_count'] + row['videos_count'],
-                    "voice": row['voice_seconds'],
-                    "voice_seconds": row['voice_seconds'],
-                    "period_start": period_start,
-                    "period_end": period_end,
-                }
-                score = compute_member_score(payload, weights)
-                tier = member_score_tier(score)
-                result = await conn.execute(
+                if not run:
+                    break
+                source_period = run['source_period_id']
+                rows = await conn.fetch(
                     """
-                    INSERT INTO member_wipe_reports (period_id, user_id, payload, score, tier)
-                    VALUES ($1, $2, $3::jsonb, $4, $5)
-                    ON CONFLICT (period_id, user_id) DO NOTHING
+                    WITH targets AS (
+                        SELECT user_id FROM users
+                        UNION
+                        SELECT user_id FROM member_activity_stats WHERE period_id = $2
+                    )
+                    SELECT t.user_id,
+                           COALESCE(s.coins_earned, 0) AS coins_earned,
+                           COALESCE(s.actions_count, 0) AS actions_count,
+                           COALESCE(s.tasks_completed, 0) AS tasks_completed,
+                           COALESCE(s.messages_count, 0) AS messages_count,
+                           COALESCE(s.images_count, 0) AS images_count,
+                           COALESCE(s.videos_count, 0) AS videos_count,
+                           COALESCE(s.voice_seconds, 0) AS voice_seconds
+                    FROM targets t
+                    LEFT JOIN member_activity_stats s
+                      ON s.user_id = t.user_id AND s.period_id = $2
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM member_wipe_reports r
+                        WHERE r.period_id = $1 AND r.user_id = t.user_id
+                    )
+                    ORDER BY t.user_id
+                    LIMIT $3
                     """,
-                    period_id, row['user_id'], json.dumps(payload, ensure_ascii=False),
-                    score, tier,
+                    wipe_id, source_period, MEMBER_WIPE_BATCH_SIZE,
                 )
-                if result == "INSERT 0 1":
-                    queued += 1
+                if not rows:
+                    break
+                now = datetime.now(timezone.utc).replace(tzinfo=None)
+                period_start = (run['period_start'] or now).strftime('%Y-%m-%d')
+                period_end = (run['period_end'] or now).strftime('%Y-%m-%d')
+                ids = []
+                for row in rows:
+                    payload = {
+                        "coins": row['coins_earned'],
+                        "actions": row['actions_count'],
+                        "tasks": row['tasks_completed'],
+                        "messages": row['messages_count'],
+                        "images": row['images_count'],
+                        "videos": row['videos_count'],
+                        "media": row['images_count'] + row['videos_count'],
+                        "voice": row['voice_seconds'],
+                        "voice_seconds": row['voice_seconds'],
+                        "period_start": period_start,
+                        "period_end": period_end,
+                    }
+                    score = compute_member_score(payload, weights)
+                    tier = member_score_tier(score)
+                    await conn.execute(
+                        "INSERT INTO member_wipe_reports "
+                        "(period_id, user_id, payload, score, tier) "
+                        "VALUES ($1, $2, $3::jsonb, $4, $5) "
+                        "ON CONFLICT (period_id, user_id) DO NOTHING",
+                        wipe_id, row['user_id'], json.dumps(payload, ensure_ascii=False),
+                        score, tier,
+                    )
+                    ids.append(row['user_id'])
+                await conn.execute(
+                    "DELETE FROM member_activity_stats "
+                    "WHERE period_id = $1 AND user_id = ANY($2::bigint[])",
+                    source_period, ids,
+                )
+                processed += len(ids)
+        if len(rows) < MEMBER_WIPE_BATCH_SIZE:
+            break
+    return processed
+
+
+async def finalize_member_wipe(wipe_id: int) -> bool:
+    """Close a wipe when no stored user is left without a saved report."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with _db_pool.acquire() as conn:
+        async with conn.transaction():
+            run = await conn.fetchrow(
+                "SELECT mode, source_period_id FROM member_wipe_runs "
+                "WHERE period_id = $1 AND status = 'running' FOR UPDATE",
+                wipe_id,
+            )
+            if not run:
+                return False
+            remaining = await conn.fetchval(
+                """
+                SELECT COUNT(*) FROM (
+                    SELECT user_id FROM users
+                    UNION
+                    SELECT user_id FROM member_activity_stats WHERE period_id = $2
+                ) t
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM member_wipe_reports r
+                    WHERE r.period_id = $1 AND r.user_id = t.user_id
+                )
+                """,
+                wipe_id, run['source_period_id'],
+            )
+            if remaining:
+                return False
             await conn.execute(
-                "UPDATE member_wipe_runs SET finished_at = NOW(), reports_total = $2 "
+                "UPDATE member_wipe_runs SET status = 'completed', finished_at = NOW(), "
+                "reports_total = (SELECT COUNT(*) FROM member_wipe_reports WHERE period_id = $1) "
                 "WHERE period_id = $1",
-                period_id, queued,
+                wipe_id,
             )
-            # Reports are safely stored at this point: only now reset the period stats.
-            await conn.execute(
-                "DELETE FROM member_activity_stats WHERE period_id = $1", period_id
-            )
-            await conn.execute(
-                "UPDATE member_stats_period SET period_id = $1, started_at = $2, "
-                "next_wipe_at = $3, last_wipe_at = $2 WHERE id = TRUE",
-                int(now.timestamp()), now, next_wipe,
-            )
-            print(f"[MemberWipe] Period {period_id} closed: {queued} reports queued.")
+            if run['mode'] == 'auto':
+                await conn.execute(
+                    "UPDATE member_stats_period SET period_id = $1, started_at = $2, "
+                    "next_wipe_at = $3, last_wipe_at = $2 WHERE id = TRUE",
+                    int(now.timestamp()), now,
+                    now + timedelta(days=MEMBER_WIPE_INTERVAL_DAYS),
+                )
+            else:
+                # Manual wipe: the report window restarts, the auto timer does not.
+                await conn.execute(
+                    "UPDATE member_stats_period SET started_at = $1 WHERE id = TRUE", now
+                )
+            print(f"[MemberWipe] Wipe {wipe_id} completed.")
             return True
+
+
+async def get_member_wipe_summary(wipe_id: int) -> dict:
+    async with _db_pool.acquire() as conn:
+        total_users = await conn.fetchval("SELECT COUNT(*) FROM users") or 0
+        run = await conn.fetchrow(
+            "SELECT status, mode, period_start, period_end FROM member_wipe_runs "
+            "WHERE period_id = $1",
+            wipe_id,
+        )
+        counts = await conn.fetchrow(
+            """
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE status = 'sent') AS sent,
+                   COUNT(*) FILTER (WHERE status IN ('pending', 'sending')) AS pending,
+                   COUNT(*) FILTER (WHERE status = 'failed') AS failed
+            FROM member_wipe_reports WHERE period_id = $1
+            """,
+            wipe_id,
+        )
+    return {
+        "wipe_id": wipe_id,
+        "total_users": int(total_users),
+        "reports_saved": int(counts['total'] or 0),
+        "reports_sent": int(counts['sent'] or 0),
+        "reports_pending": int(counts['pending'] or 0),
+        "reports_failed": int(counts['failed'] or 0),
+        "status": run['status'] if run else 'missing',
+        "mode": run['mode'] if run else '?',
+    }
+
+
+def _build_wipe_summary_embed(summary: dict, manual: bool) -> discord.Embed:
+    completed = summary['status'] == 'completed'
+    embed = discord.Embed(
+        title=("📊 ملخص المسح اليدوي / Manual wipe summary" if manual
+               else "📊 ملخص المسح التلقائي / Automatic wipe summary"),
+        color=discord.Color.green() if completed else discord.Color.orange(),
+    )
+    embed.add_field(name="👥 إجمالي المستخدمين في DB / Users in DB",
+                    value=f"{summary['total_users']:,}", inline=True)
+    embed.add_field(name="📝 تقارير محفوظة / Reports saved",
+                    value=f"{summary['reports_saved']:,}", inline=True)
+    embed.add_field(name="📩 أُرسلت / Sent",
+                    value=f"{summary['reports_sent']:,}", inline=True)
+    embed.add_field(name="🔁 بانتظار إعادة المحاولة / Pending retry",
+                    value=f"{summary['reports_pending']:,}", inline=True)
+    embed.add_field(name="♻️ أُعيد ضبط إحصائها / Users reset",
+                    value=f"{summary['reports_saved']:,}", inline=True)
+    embed.add_field(name="⚠️ فشل / Failed",
+                    value=f"{summary['reports_failed']:,}", inline=True)
+    embed.add_field(
+        name="🧭 الحالة / Status",
+        value=("✅ مكتملة / completed" if completed
+               else "⏳ غير مكتملة — ستُستكمل تلقائيًا / incomplete — will resume"),
+        inline=False,
+    )
+    embed.set_footer(text=f"Wipe ID: {summary['wipe_id']} · {summary['mode']}")
+    return embed
+
+
+class MemberWipeConfirmView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "❌ هذا التأكيد ليس لك.\n❌ This confirmation is not yours.", ephemeral=True
+            )
+            return False
+        return await is_admin_interaction(interaction)
+
+    @discord.ui.button(label="✅ تأكيد المسح / Confirm wipe", style=discord.ButtonStyle.danger)
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        self.stop()
+        wipe_id = await start_member_wipe('manual', created_by=interaction.user.id)
+        if wipe_id is None:
+            await interaction.followup.send(
+                "⏳ هناك عملية مسح قيد التنفيذ بالفعل. انتظر انتهاءها ثم أعد المحاولة.\n"
+                "⏳ Another wipe is already running. Wait for it to finish and retry.",
+                ephemeral=True,
+            )
+            return
+        await process_member_wipe(wipe_id)
+        done = await finalize_member_wipe(wipe_id)
+        if not done:
+            await process_member_wipe(wipe_id)
+            done = await finalize_member_wipe(wipe_id)
+        await deliver_member_wipe_reports()
+        summary = await get_member_wipe_summary(wipe_id)
+        await interaction.followup.send(
+            embed=_build_wipe_summary_embed(summary, manual=True), ephemeral=True
+        )
+
+    @discord.ui.button(label="❌ إلغاء / Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(
+            content="❌ تم إلغاء المسح اليدوي.\n❌ Manual wipe cancelled.",
+            embed=None, view=None,
+        )
+
+
+@BOT.tree.command(
+    name="member-wipe",
+    description="تنفيذ مسح يدوي لإحصائيات الأعضاء (Admin only) / Run a manual member stats wipe",
+)
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def slash_member_wipe(interaction: discord.Interaction):
+    if not await is_admin_interaction(interaction):
+        return
+    running = await get_running_wipe()
+    if running:
+        await interaction.response.send_message(
+            f"⏳ هناك عملية مسح قيد التنفيذ بالفعل (Wipe ID: `{running['period_id']}`). "
+            "انتظر انتهاءها ثم أعد المحاولة.\n"
+            "⏳ Another wipe is already running. Wait for it to finish and retry.",
+            ephemeral=True,
+        )
+        return
+    async with _db_pool.acquire() as conn:
+        total_users = await conn.fetchval("SELECT COUNT(*) FROM users") or 0
+    period = await get_member_stats_period()
+    period_start = (
+        period['started_at'].strftime('%Y-%m-%d %H:%M') if period else '?'
+    )
+    embed = discord.Embed(
+        title="⚠️ تأكيد المسح اليدوي / Confirm manual wipe",
+        description=(
+            f"سيتم إنشاء تقرير لكل مستخدم محفوظ في قاعدة البيانات، ثم إعادة ضبط "
+            f"إحصائيات النشاط المؤقتة فقط.\n\n"
+            f"• المستخدمون المستهدفون: **{total_users:,}**\n"
+            f"• بداية الفترة: **{period_start} UTC**\n"
+            f"• الأرصدة والمخزون والمشتريات: **لن تتغير**\n"
+            f"• موعد المسح التلقائي: **لن يتغير**\n\n"
+            f"*A report is saved for every stored user before any stats are reset.*"
+        ),
+        color=discord.Color.orange(),
+    )
+    await interaction.response.send_message(
+        embed=embed,
+        view=MemberWipeConfirmView(interaction.user.id),
+        ephemeral=True,
+    )
+
+
+async def run_member_wipe_if_due() -> bool:
+    """Auto wipe (or resume an interrupted one), shared with /member-wipe."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    period = await get_member_stats_period()
+    if not period:
+        return False
+    running = await get_running_wipe()
+    if running is None and period['next_wipe_at'] > now:
+        return False
+    wipe_id = await start_member_wipe('auto', resume=True)
+    if wipe_id is None:
+        return False
+    await process_member_wipe(wipe_id)
+    done = await finalize_member_wipe(wipe_id)
+    if done:
+        await sync_hub_wipe_countdown(force=True)
+    return done
 
 
 _last_wipe_countdown_text = None
@@ -8798,10 +9109,7 @@ _last_wipe_countdown_text = None
 async def sync_hub_wipe_countdown(force: bool = False):
     """Edit the existing hub message; never send a new one."""
     global _last_wipe_countdown_text
-    period = await get_member_stats_period()
-    if not period:
-        return
-    text = format_wipe_countdown(period['next_wipe_at'])
+    text = await wipe_countdown_markup()
     if not force and text == _last_wipe_countdown_text:
         return
     channel_id = await get_hub_channel_id()
@@ -8839,9 +9147,8 @@ async def sync_hub_wipe_countdown(force: bool = False):
 async def member_wipe_loop():
     await BOT.wait_until_ready()
     try:
-        wiped = await run_member_wipe_if_due()
+        await run_member_wipe_if_due()
         await deliver_member_wipe_reports()
-        await sync_hub_wipe_countdown(force=wiped)
     except Exception as exc:
         print(f"[MemberWipe] Loop error: {exc}")
 
@@ -11947,6 +12254,9 @@ async def setup_hub(ctx):
     embed = discord.Embed(description=description, color=discord.Color.from_str("#595959"))
     if embed_url:
         embed.set_image(url=embed_url)
+    embed.add_field(
+        name="Next Member Wipe", value=await wipe_countdown_markup(), inline=False
+    )
     view = ControlPanelView()
     sent = await ctx.send(embed=embed, view=view)
     if sent is not None:
@@ -13216,6 +13526,9 @@ async def recreate_hub(channel):
     embed = discord.Embed(description=description, color=discord.Color.from_str("#595959"))
     if embed_url:
         embed.set_image(url=embed_url)
+    embed.add_field(
+        name="Next Member Wipe", value=await wipe_countdown_markup(), inline=False
+    )
     view = ControlPanelView()
     sent = await channel.send(embed=embed, view=view)
     if sent is not None:
