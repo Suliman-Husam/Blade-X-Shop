@@ -377,6 +377,76 @@ async def init_db():
             )
         """)
 
+        # ---- Round 12: member activity stats, 30-day wipe state, DM reports ----
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS member_stats_period (
+                id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+                period_id BIGINT NOT NULL,
+                started_at TIMESTAMP NOT NULL,
+                next_wipe_at TIMESTAMP NOT NULL,
+                last_wipe_at TIMESTAMP
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS member_activity_stats (
+                user_id BIGINT NOT NULL,
+                period_id BIGINT NOT NULL,
+                coins_earned BIGINT NOT NULL DEFAULT 0,
+                actions_count INTEGER NOT NULL DEFAULT 0,
+                tasks_completed INTEGER NOT NULL DEFAULT 0,
+                messages_count INTEGER NOT NULL DEFAULT 0,
+                images_count INTEGER NOT NULL DEFAULT 0,
+                videos_count INTEGER NOT NULL DEFAULT 0,
+                voice_seconds BIGINT NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (user_id, period_id)
+            )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_mas_period
+            ON member_activity_stats (period_id)
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS member_wipe_runs (
+                period_id BIGINT PRIMARY KEY,
+                started_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                finished_at TIMESTAMP,
+                reports_total INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS member_wipe_reports (
+                id SERIAL PRIMARY KEY,
+                period_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
+                payload JSONB NOT NULL,
+                score INTEGER NOT NULL DEFAULT 0,
+                tier TEXT NOT NULL DEFAULT 'Beginner',
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                claimed_at TIMESTAMP,
+                created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                sent_at TIMESTAMP,
+                UNIQUE (period_id, user_id)
+            )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_mwr_status
+            ON member_wipe_reports (status, id)
+        """)
+        _mw_now = datetime.now(timezone.utc).replace(tzinfo=None)
+        await conn.execute(
+            """
+            INSERT INTO member_stats_period (id, period_id, started_at, next_wipe_at)
+            VALUES (TRUE, $1, $2, $3)
+            ON CONFLICT (id) DO NOTHING
+            """,
+            int(_mw_now.timestamp()),
+            _mw_now,
+            _mw_now + timedelta(days=30),
+        )
+
         default_config = [
             ('price_flashbang', None, 2500),
             ('price_shield', None, 2000),
@@ -464,6 +534,10 @@ async def init_db():
             ('uncle_normal_rewards', '400,500,600,700,800', None),
             ('uncle_happy_rewards', '1000,1500,Flashbang,Shield,X4 Ticket', None),
             (TASK_BREAK_RATE_KEY, None, DEFAULT_TASK_BREAK_RATE),
+            ('smuggler_stock_date', '', None),
+            ('smuggler_stock_json', '{}', None),
+            ('smuggler_stock_message_id', None, 0),
+            (MEMBER_SCORE_WEIGHTS_KEY, '{}', None),
         ]
         for key, v_str, v_int in default_config:
             if v_str is not None:
@@ -1050,6 +1124,8 @@ async def update_balance(user_id, amount, reason=""):
                     "UPDATE users SET balance = 0 WHERE user_id = $1", user_id
                 )
                 raise RuntimeError(f"Balance became negative for user {user_id}, reset to 0")
+    if amount > 0:
+        await record_member_activity(user_id, "coins", amount)
 
 
 async def log_action(user_id, action_type, details):
@@ -2893,6 +2969,7 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
                     await interaction.followup.send(embed=embed, ephemeral=False)
 
                 await send_arrow_reflect_notifications(user, target, steal_amount)
+                await record_member_activity(user.id, "action")
                 return
 
             steal_amount = _lucky_arrow_amount(target_bal)
@@ -2942,6 +3019,7 @@ async def use_lucky_arrow(interaction: discord.Interaction, target: discord.Memb
         await target.send(embed=dm_embed)
     except Exception as exc:
         print(f"[LuckyArrow] DM to target failed: {exc}")
+    await record_member_activity(user.id, "action")
 
 
 @BOT.tree.command(name="arrow", description="استخدم سهم الحظ على عضو آخر / Use a lucky arrow on another member")
@@ -3040,6 +3118,7 @@ async def text_arrow(ctx, target: discord.Member):
                 )
                 await ctx.send(embed=embed)
                 await send_arrow_reflect_notifications(user, target, steal_amount)
+                await record_member_activity(user.id, "action")
                 return
 
             steal_amount = _lucky_arrow_amount(target_bal)
@@ -3086,6 +3165,7 @@ async def text_arrow(ctx, target: discord.Member):
         await target.send(embed=dm_embed)
     except Exception as exc:
         print(f"[LuckyArrow] DM to target failed: {exc}")
+    await record_member_activity(user.id, "action")
 
 
 # ==========================================
@@ -3204,6 +3284,7 @@ async def apply_time_freeze(interaction: discord.Interaction, target: discord.Me
         await target.send(embed=dm_embed)
     except Exception as exc:
         print(f"[TimeFreeze] DM to target failed: {exc}")
+    await record_member_activity(user.id, "action")
 
 
 @BOT.tree.command(
@@ -3291,6 +3372,7 @@ async def text_freeze(ctx, target: discord.Member):
         await target.send(embed=dm_embed)
     except Exception as exc:
         print(f"[TimeFreeze] DM to target failed: {exc}")
+    await record_member_activity(user.id, "action")
 
 
 # ==========================================
@@ -3349,6 +3431,7 @@ async def gift_shield(interaction: discord.Interaction, target: discord.Member, 
             await conn.execute(f"UPDATE users SET {col} = {col} + 1 WHERE user_id = $1", target.id)
 
     await async_log_action(user.id, "GIFT_SHIELD", f"أهدى {display} إلى {target.name}")
+    await record_member_activity(user.id, "action")
     embed = discord.Embed(
         title="🎁 إهداء درع! / Shield Gift!",
         description=(
@@ -3427,6 +3510,7 @@ async def text_gift_shield(ctx, target: discord.Member, shield_type: str = "norm
             await conn.execute(f"UPDATE users SET {col} = {col} + 1 WHERE user_id = $1", target.id)
 
     await async_log_action(user.id, "GIFT_SHIELD", f"أهدى {display} إلى {target.name}")
+    await record_member_activity(user.id, "action")
     embed = discord.Embed(
         title="🎁 إهداء درع! / Shield Gift!",
         description=(
@@ -4300,6 +4384,7 @@ async def apply_flash(interaction: discord.Interaction, target: discord.Member):
         f"✅ تم استخدام الفلاش على {target.mention}!\n✅ Used Flash on {target.mention}!",
         ephemeral=True,
     )
+    await record_member_activity(user.id, "action")
 
 
 class FlashbangModal(discord.ui.Modal):
@@ -4408,6 +4493,7 @@ async def send_ghost_message(interaction: discord.Interaction, message: str,
     await interaction.followup.send(
         "✅ تم إرسال همستك الشبحية!\n✅ Your ghostly whisper has been sent!", ephemeral=True
     )
+    await record_member_activity(interaction.user.id, "action")
 
 
 class GhostModal(discord.ui.Modal):
@@ -5057,6 +5143,7 @@ class SmugglerBuyPanelSelect(discord.ui.Select):
             label = SMUGGLER_PANEL_LABELS.get(item_key, item_key)
             options.append(discord.SelectOption(label=label[:100], value=item_key))
         super().__init__(
+            custom_id="smuggler_buy_select",
             placeholder="🛒 اختر أيتم للشراء بخصم 30% / Select an item to buy (30% off)...",
             options=options[:25],
             min_values=1, max_values=1,
@@ -5145,6 +5232,7 @@ class SmugglerSellPanelSelect(discord.ui.Select):
             label = SMUGGLER_PANEL_LABELS.get(item_key, item_key)
             options.append(discord.SelectOption(label=label[:100], value=item_key))
         super().__init__(
+            custom_id="smuggler_sell_select",
             placeholder="💰 اختر أيتم للبيع (المهرب يدفع 50%) / Select an item to sell (Smuggler pays 50%)...",
             options=options[:25],
             min_values=1, max_values=1,
@@ -5325,6 +5413,285 @@ async def setup_smuggler(ctx):
         await ctx.message.delete()
     except Exception:
         pass
+
+
+# ==========================================
+# Today's Smuggler Stock (single persistent message)
+# ==========================================
+
+SMUGGLER_STOCK_DATE_KEY = "smuggler_stock_date"
+SMUGGLER_STOCK_JSON_KEY = "smuggler_stock_json"
+SMUGGLER_STOCK_MESSAGE_KEY = "smuggler_stock_message_id"
+SMUGGLER_STOCK_SIZE = 3
+SMUGGLER_STOCK_PRICE_MIN = 0.85
+SMUGGLER_STOCK_PRICE_MAX = 1.15
+_smuggler_stock_lock = asyncio.Lock()
+_smuggler_message_lock = asyncio.Lock()
+_smuggler_last_synced = None
+
+
+async def get_smuggler_stock(force_rotate: bool = False) -> dict:
+    """Return today's stock (UTC day). Rotates at most once per day and persists it."""
+    today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+    async with _smuggler_stock_lock:
+        stored_date = await get_config_str(SMUGGLER_STOCK_DATE_KEY)
+        if not force_rotate and stored_date == today:
+            raw = await get_config_str(SMUGGLER_STOCK_JSON_KEY)
+            try:
+                stock = json.loads(raw) if raw else {}
+                if isinstance(stock, dict) and stock:
+                    return stock
+            except Exception as exc:
+                print(f"[SmugglerStock] Invalid stored JSON, rotating: {exc}")
+        item_keys = list(SMUGGLER_ITEM_MAP.keys())
+        chosen = random.sample(item_keys, min(SMUGGLER_STOCK_SIZE, len(item_keys)))
+        stock = {}
+        for item_key in chosen:
+            price_key, _col = SMUGGLER_ITEM_MAP[item_key]
+            base = await get_price(price_key)
+            factor = round(random.uniform(SMUGGLER_STOCK_PRICE_MIN, SMUGGLER_STOCK_PRICE_MAX), 3)
+            stock[item_key] = {
+                "price": max(1, int(base * factor)),
+                "sell_price": max(1, int(base * 0.50)),
+                "limit": random.randint(2, 3),
+                "factor": factor,
+            }
+        await set_config_str(SMUGGLER_STOCK_DATE_KEY, today)
+        await set_config_str(SMUGGLER_STOCK_JSON_KEY, json.dumps(stock, ensure_ascii=False))
+        print(f"[SmugglerStock] Rotated stock for {today}: {', '.join(stock.keys())}")
+        return stock
+
+
+def _build_smuggler_stock_embed(stock: dict) -> discord.Embed:
+    lines = []
+    for item_key, info in stock.items():
+        label = SMUGGLER_PANEL_LABELS.get(item_key, item_key)
+        lines.append(
+            f"• {label}\n"
+            f"   🛒 شراء / Buy: **{info.get('price', 0)}** {COIN_EMOJI} · "
+            f"💰 بيع / Sell: **{info.get('sell_price', 0)}** {COIN_EMOJI} · "
+            f"📦 حد يومي / Daily limit: **{info.get('limit', 0)}**"
+        )
+    embed = discord.Embed(
+        title="🕵️ Today's Smuggler Stock",
+        description=(
+            "**بضاعة اليوم المتجددة!** تتغير القائمة كل 24 ساعة (UTC).\n"
+            "اختر من قائمتي الشراء أو البيع بالأسفل.\n\n"
+            + "\n".join(lines)
+            + "\n\n*Today's rotating stock. Refreshes every 24h (UTC).*"
+        ),
+        color=discord.Color(WHITE_ACCENT),
+    )
+    embed.set_footer(text="The Smuggler · Daily Stock · Buy / Sell")
+    return embed
+
+
+class SmugglerStockBuySelect(discord.ui.Select):
+    def __init__(self, stock: dict):
+        options = [
+            discord.SelectOption(
+                label=f"{SMUGGLER_PANEL_LABELS.get(k, k)} - {v.get('price', 0)} BLZ"[:100],
+                value=k,
+            )
+            for k, v in list(stock.items())[:25]
+        ]
+        super().__init__(
+            custom_id="smuggler_stock_buy",
+            placeholder="🛒 شراء / Buy...",
+            options=options or [discord.SelectOption(label="No stock", value="none")],
+            min_values=1, max_values=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        item_key = self.values[0]
+        if interaction.channel_id != SMUGGLER_CHANNEL_ID:
+            await interaction.followup.send(
+                "❌ يجب استخدام هذا الزر في روم The Smuggler فقط.\n"
+                "❌ This panel only works in The Smuggler room.", ephemeral=True)
+            return
+        if item_key not in SMUGGLER_ITEM_MAP:
+            await interaction.followup.send("❌ أيتم غير معروف.", ephemeral=True)
+            return
+        econ_ban = await async_is_economy_banned(interaction.user.id)
+        if econ_ban:
+            await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}", ephemeral=True)
+            return
+        shop_ban = await async_is_shop_banned(interaction.user.id)
+        if shop_ban:
+            await interaction.followup.send(f"❌ محظور من المتجر! السبب: {shop_ban}", ephemeral=True)
+            return
+        stock = await get_smuggler_stock()
+        info = stock.get(item_key)
+        if not info:
+            await interaction.followup.send(
+                "❌ هذا الأيتم ليس ضمن بضاعة اليوم.\n❌ This item is not in today's stock.",
+                ephemeral=True)
+            return
+        price = int(info["price"])
+        limit = int(info["limit"])
+        col_name = SMUGGLER_ITEM_MAP[item_key][1]
+        today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+        limit_type = f"smuggler_stock_{item_key}"
+        async with db_lock:
+            async with _db_pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
+                        interaction.user.id,
+                    )
+                    row = await conn.fetchrow(
+                        "SELECT balance FROM users WHERE user_id = $1 FOR UPDATE",
+                        interaction.user.id)
+                    bal = row['balance'] if row else 0
+                    if bal < price:
+                        await interaction.followup.send(
+                            f"❌ رصيدك غير كافٍ! تحتاج {price} {COIN_EMOJI}.", ephemeral=True)
+                        return
+                    lim = await conn.fetchrow(
+                        "SELECT purchased_today, last_purchase_date FROM user_daily_limits "
+                        "WHERE user_id = $1 AND item_type = $2 FOR UPDATE",
+                        interaction.user.id, limit_type)
+                    purchased = lim['purchased_today'] if (
+                        lim and lim['last_purchase_date'] == today) else 0
+                    if purchased + 1 > limit:
+                        await interaction.followup.send(
+                            f"❌ وصلت للحد اليومي لهذا الأيتم ({limit}).", ephemeral=True)
+                        return
+                    await conn.execute(
+                        f"UPDATE users SET balance = balance - $1, {col_name} = {col_name} + 1 "
+                        "WHERE user_id = $2",
+                        price, interaction.user.id)
+                    await conn.execute(
+                        """
+                        INSERT INTO user_daily_limits (user_id, item_type, purchased_today, last_purchase_date)
+                        VALUES ($1, $2, 1, $3)
+                        ON CONFLICT (user_id, item_type) DO UPDATE SET
+                            purchased_today = CASE
+                                WHEN user_daily_limits.last_purchase_date = EXCLUDED.last_purchase_date
+                                THEN user_daily_limits.purchased_today + 1
+                                ELSE 1 END,
+                            last_purchase_date = EXCLUDED.last_purchase_date
+                        """,
+                        interaction.user.id, limit_type, today)
+        await async_log_action(
+            interaction.user.id, "SMUGGLER_STOCK_BUY",
+            f"Bought {item_key} for {price} BLZ (daily stock)")
+        await interaction.followup.send(
+            f"✅ تم شراء **{item_key}** بـ {price} {COIN_EMOJI}.\n"
+            f"✅ Purchased **{item_key}** for {price} {COIN_EMOJI}.", ephemeral=True)
+
+
+class SmugglerStockSellSelect(discord.ui.Select):
+    def __init__(self, stock: dict):
+        options = [
+            discord.SelectOption(
+                label=f"{SMUGGLER_PANEL_LABELS.get(k, k)} - {v.get('sell_price', 0)} BLZ"[:100],
+                value=k,
+            )
+            for k, v in list(stock.items())[:25]
+        ]
+        super().__init__(
+            custom_id="smuggler_stock_sell",
+            placeholder="💰 بيع / Sell...",
+            options=options or [discord.SelectOption(label="No stock", value="none")],
+            min_values=1, max_values=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        item_key = self.values[0]
+        if interaction.channel_id != SMUGGLER_CHANNEL_ID:
+            await interaction.followup.send(
+                "❌ يجب استخدام هذا الزر في روم The Smuggler فقط.", ephemeral=True)
+            return
+        if item_key not in SMUGGLER_ITEM_MAP:
+            await interaction.followup.send("❌ أيتم غير معروف.", ephemeral=True)
+            return
+        econ_ban = await async_is_economy_banned(interaction.user.id)
+        if econ_ban:
+            await interaction.followup.send(f"❌ محظور اقتصادياً: {econ_ban}", ephemeral=True)
+            return
+        shop_ban = await async_is_shop_banned(interaction.user.id)
+        if shop_ban:
+            await interaction.followup.send(f"❌ محظور من المتجر! السبب: {shop_ban}", ephemeral=True)
+            return
+        stock = await get_smuggler_stock()
+        info = stock.get(item_key)
+        if not info:
+            await interaction.followup.send(
+                "❌ هذا الأيتم ليس ضمن بضاعة اليوم.", ephemeral=True)
+            return
+        sell_price = int(info["sell_price"])
+        col_name = SMUGGLER_ITEM_MAP[item_key][1]
+        async with db_lock:
+            async with _db_pool.acquire() as conn:
+                async with conn.transaction():
+                    row = await conn.fetchrow(
+                        f"SELECT {col_name} FROM users WHERE user_id = $1 FOR UPDATE",
+                        interaction.user.id)
+                    have = row[col_name] if row else 0
+                    if have <= 0:
+                        await interaction.followup.send(
+                            f"❌ لا تملك {item_key}.", ephemeral=True)
+                        return
+                    await conn.execute(
+                        f"UPDATE users SET {col_name} = {col_name} - 1, "
+                        "balance = balance + $1 WHERE user_id = $2",
+                        sell_price, interaction.user.id)
+        await async_log_action(
+            interaction.user.id, "SMUGGLER_STOCK_SELL",
+            f"Sold {item_key} for {sell_price} BLZ (daily stock)")
+        await interaction.followup.send(
+            f"✅ تم بيع **{item_key}** بـ {sell_price} {COIN_EMOJI}.", ephemeral=True)
+
+
+class SmugglerStockView(discord.ui.View):
+    def __init__(self, stock: dict):
+        super().__init__(timeout=None)
+        self.add_item(SmugglerStockBuySelect(stock))
+        self.add_item(SmugglerStockSellSelect(stock))
+
+
+async def update_smuggler_stock_message(force_new: bool = False):
+    """Edit the stored stock message; create exactly one replacement if it is gone."""
+    stock = await get_smuggler_stock()
+    async with _smuggler_message_lock:
+        channel = BOT.get_channel(SMUGGLER_CHANNEL_ID)
+        if channel is None:
+            print("[SmugglerStock] Smuggler channel not available.")
+            return
+        embed = _build_smuggler_stock_embed(stock)
+        view = SmugglerStockView(stock)
+        message_id = await get_config_int(SMUGGLER_STOCK_MESSAGE_KEY)
+        if message_id and not force_new:
+            try:
+                msg = await channel.fetch_message(message_id)
+                await msg.edit(embed=embed, view=view)
+                return
+            except discord.NotFound:
+                print("[SmugglerStock] Stored message missing; creating one replacement.")
+            except Exception as exc:
+                print(f"[SmugglerStock] Edit failed, keeping stored id: {exc}")
+                return
+        sent = await channel.send(embed=embed, view=view)
+        await set_config_int(SMUGGLER_STOCK_MESSAGE_KEY, sent.id)
+
+
+async def sync_smuggler_stock(force: bool = False):
+    global _smuggler_last_synced
+    stock = await get_smuggler_stock()
+    date = await get_config_str(SMUGGLER_STOCK_DATE_KEY)
+    msg_id = await get_config_int(SMUGGLER_STOCK_MESSAGE_KEY)
+    signature = (date, msg_id, json.dumps(stock, sort_keys=True))
+    if not force and signature == _smuggler_last_synced:
+        return
+    await update_smuggler_stock_message()
+    _smuggler_last_synced = (
+        date,
+        await get_config_int(SMUGGLER_STOCK_MESSAGE_KEY),
+        json.dumps(stock, sort_keys=True),
+    )
 
 
 # ==========================================
@@ -6865,6 +7232,8 @@ async def complete_daily_task(user_id):
                         f"UPDATE users SET {col} = {col} + $1 WHERE user_id = $2", qty, user_id
                     )
 
+        await record_member_activity(user_id, "task")
+
         try:
             user_obj = await BOT.fetch_user(user_id)
             uname = f"{user_obj.name}#{user_obj.discriminator}" if user_obj else f"user_{user_id}"
@@ -7549,6 +7918,393 @@ async def is_flashbanged(user_id):
 
 
 # ==========================================
+# Member activity statistics · 30-day wipe · DM reports
+# ==========================================
+
+MEMBER_WIPE_INTERVAL_DAYS = 30
+MEMBER_REPORT_MAX_ATTEMPTS = 5
+MEMBER_REPORT_BATCH = 10
+MEMBER_REPORT_STUCK_MINUTES = 15
+MEMBER_VOICE_SEGMENT_CAP_SECONDS = 6 * 3600
+MEMBER_SCORE_WEIGHTS_KEY = "member_score_weights"
+
+# Central, tunable scoring model (0-100). Each entry: cap = value that yields full
+# points, points = contribution to the final score. Overridable at runtime with a
+# JSON config value under `member_score_weights`, e.g.
+#   {"coins": {"cap": 100000, "points": 40}}
+MEMBER_SCORE_WEIGHTS = {
+    "coins":    {"cap": 50_000,  "points": 35},
+    "messages": {"cap": 2_000,   "points": 20},
+    "media":    {"cap": 200,     "points": 10},
+    "voice":    {"cap": 360_000, "points": 15},  # 100 hours
+    "actions":  {"cap": 100,     "points": 10},
+    "tasks":    {"cap": 30,      "points": 10},
+}
+MEMBER_SCORE_TIERS = [
+    ("Elite", 75),
+    ("Dedicated", 50),
+    ("Active", 25),
+    ("Beginner", 0),
+]
+MEMBER_SCORE_TIER_AR = {
+    "Beginner": "مبتدئ",
+    "Active": "نشط",
+    "Dedicated": "مجتهد",
+    "Elite": "نخبة",
+}
+MEMBER_SCORE_TIER_COMMENT = {
+    "Beginner": "بداية جيدة — شارك أكثر لتصل إلى Active. / Good start — stay active to reach Active.",
+    "Active": "نشاط جيد ومستمر. / Solid, consistent activity.",
+    "Dedicated": "من الأعضاء المجتهدين. / One of the dedicated members.",
+    "Elite": "من نخبة السيرفر هذا الشهر. / Among this month's elite.",
+}
+
+_ACTIVITY_FIELDS = {
+    "coins": "coins_earned",
+    "action": "actions_count",
+    "task": "tasks_completed",
+    "message": "messages_count",
+    "image": "images_count",
+    "video": "videos_count",
+    "voice": "voice_seconds",
+}
+
+
+async def record_member_activity(user_id: int, kind: str, amount: int = 1):
+    """Increment a period counter. Never raises: stats must not break rewards."""
+    col = _ACTIVITY_FIELDS.get(kind)
+    if not col or amount <= 0:
+        return
+    try:
+        async with _db_pool.acquire() as conn:
+            await conn.execute(
+                f"""
+                INSERT INTO member_activity_stats (user_id, period_id, {col})
+                SELECT $1, period_id, $2 FROM member_stats_period
+                ON CONFLICT (user_id, period_id) DO UPDATE SET
+                    {col} = member_activity_stats.{col} + EXCLUDED.{col},
+                    updated_at = NOW()
+                """,
+                user_id, amount,
+            )
+    except Exception as exc:
+        print(f"[MemberStats] record failed ({kind}/{user_id}): {exc}")
+
+
+async def get_member_stats_period():
+    try:
+        async with _db_pool.acquire() as conn:
+            return await conn.fetchrow(
+                "SELECT period_id, started_at, next_wipe_at, last_wipe_at "
+                "FROM member_stats_period WHERE id = TRUE"
+            )
+    except Exception as exc:
+        print(f"[MemberStats] period read failed: {exc}")
+        return None
+
+
+def format_wipe_countdown(next_wipe_at) -> str:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    seconds = max(0, int((next_wipe_at - now).total_seconds()))
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    return f"{days} Days, {hours} Hours, {minutes} Minutes"
+
+
+async def get_member_score_weights() -> dict:
+    weights = {k: dict(v) for k, v in MEMBER_SCORE_WEIGHTS.items()}
+    try:
+        raw = await get_config_str(MEMBER_SCORE_WEIGHTS_KEY)
+        if raw:
+            override = json.loads(raw)
+            if isinstance(override, dict):
+                for key, val in override.items():
+                    if key in weights and isinstance(val, dict):
+                        for field in ("cap", "points"):
+                            if field in val:
+                                weights[key][field] = max(0.0, float(val[field]))
+    except Exception as exc:
+        print(f"[MemberStats] Invalid score weights override: {exc}")
+    return weights
+
+
+def compute_member_score(payload: dict, weights: dict) -> int:
+    total = 0.0
+    for key, cfg in weights.items():
+        value = float(payload.get(key, 0) or 0)
+        cap = float(cfg.get("cap") or 0)
+        points = float(cfg.get("points") or 0)
+        if cap <= 0 or points <= 0:
+            continue
+        total += min(value / cap, 1.0) * points
+    return max(0, min(100, int(round(total))))
+
+
+def member_score_tier(score: int) -> str:
+    for name, threshold in MEMBER_SCORE_TIERS:
+        if score >= threshold:
+            return name
+    return "Beginner"
+
+
+def _payload_dict(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        return json.loads(raw or "{}")
+    except Exception:
+        return {}
+
+
+def _build_wipe_report_embed(payload: dict, score: int, tier: str) -> discord.Embed:
+    voice_hours = float(payload.get("voice_seconds", 0) or 0) / 3600.0
+    embed = discord.Embed(
+        title="📊 تقرير نشاطك الشهري / Your 30-day activity report",
+        description=(
+            f"**التقييم / Score:** {score}/100 · **{tier}** "
+            f"({MEMBER_SCORE_TIER_AR.get(tier, tier)})\n"
+            f"الفترة / Period: {payload.get('period_start', '?')} → {payload.get('period_end', '?')}"
+        ),
+        color=discord.Color.gold() if tier == "Elite" else discord.Color(WHITE_ACCENT),
+    )
+    embed.add_field(name="💰 العملات المكتسبة / Coins earned",
+                    value=f"{int(payload.get('coins', 0) or 0):,}", inline=True)
+    embed.add_field(name="⚔️ الأكشنات / Actions",
+                    value=str(int(payload.get('actions', 0) or 0)), inline=True)
+    embed.add_field(name="📋 المهام / Tasks",
+                    value=str(int(payload.get('tasks', 0) or 0)), inline=True)
+    embed.add_field(name="💬 الرسائل / Messages",
+                    value=str(int(payload.get('messages', 0) or 0)), inline=True)
+    embed.add_field(name="🖼️ الصور / Images",
+                    value=str(int(payload.get('images', 0) or 0)), inline=True)
+    embed.add_field(name="🎬 الفيديوهات / Videos",
+                    value=str(int(payload.get('videos', 0) or 0)), inline=True)
+    embed.add_field(name="🎙️ الصوت / Voice", value=f"{voice_hours:.1f} h", inline=True)
+    embed.add_field(
+        name="🧭 التقييم النهائي / Overall",
+        value=MEMBER_SCORE_TIER_COMMENT.get(tier, "-"),
+        inline=False,
+    )
+    embed.set_footer(text="Blade X · Activity report · Stats are reset after this report is saved")
+    return embed
+
+
+async def _mark_report(report_id: int, attempts: int, error: str):
+    status = "failed" if attempts >= MEMBER_REPORT_MAX_ATTEMPTS else "pending"
+    async with _db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE member_wipe_reports SET status = $1, last_error = $2, claimed_at = NULL "
+            "WHERE id = $3",
+            status, error[:300], report_id,
+        )
+
+
+async def deliver_member_wipe_reports():
+    """Send pending reports. One failure never stops the others, and each row is
+    claimed atomically so retries/restarts do not double-send in normal operation."""
+    async with _db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE member_wipe_reports SET status = "
+            "CASE WHEN attempts >= $2 THEN 'failed' ELSE 'pending' END, claimed_at = NULL "
+            "WHERE status = 'sending' AND claimed_at < NOW() - ($1 || ' minutes')::interval",
+            str(MEMBER_REPORT_STUCK_MINUTES), MEMBER_REPORT_MAX_ATTEMPTS,
+        )
+        rows = await conn.fetch(
+            """
+            UPDATE member_wipe_reports
+            SET status = 'sending', attempts = attempts + 1, claimed_at = NOW()
+            WHERE id IN (
+                SELECT id FROM member_wipe_reports
+                WHERE status = 'pending' AND attempts < $1
+                ORDER BY id
+                LIMIT $2
+                FOR UPDATE SKIP LOCKED
+            )
+            RETURNING id, user_id, payload, score, tier, attempts
+            """,
+            MEMBER_REPORT_MAX_ATTEMPTS, MEMBER_REPORT_BATCH,
+        )
+    for row in rows:
+        try:
+            user = BOT.get_user(row['user_id'])
+            if user is None:
+                user = await BOT.fetch_user(row['user_id'])
+            embed = _build_wipe_report_embed(
+                _payload_dict(row['payload']), int(row['score']), row['tier'])
+            await user.send(embed=embed)
+        except discord.Forbidden:
+            await _mark_report(row['id'], row['attempts'], "DM closed (Forbidden)")
+        except discord.NotFound:
+            await _mark_report(row['id'], row['attempts'], "User not found")
+        except Exception as exc:
+            await _mark_report(row['id'], row['attempts'], f"{type(exc).__name__}: {exc}")
+        else:
+            async with _db_pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE member_wipe_reports SET status = 'sent', sent_at = NOW(), "
+                    "last_error = NULL WHERE id = $1",
+                    row['id'],
+                )
+
+
+async def run_member_wipe_if_due() -> bool:
+    """Close the period exactly once: save every report first, then reset stats.
+    The single-row FOR UPDATE lock serialises multiple bot instances."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with _db_pool.acquire() as conn:
+        async with conn.transaction():
+            period = await conn.fetchrow(
+                "SELECT period_id, next_wipe_at FROM member_stats_period "
+                "WHERE id = TRUE FOR UPDATE"
+            )
+            if not period or period['next_wipe_at'] > now:
+                return False
+            period_id = period['period_id']
+            next_wipe = now + timedelta(days=MEMBER_WIPE_INTERVAL_DAYS)
+            claimed = await conn.fetchval(
+                "INSERT INTO member_wipe_runs (period_id) VALUES ($1) "
+                "ON CONFLICT (period_id) DO NOTHING RETURNING period_id",
+                period_id,
+            )
+            if claimed is None:
+                await conn.execute(
+                    "UPDATE member_stats_period SET next_wipe_at = $1 WHERE id = TRUE",
+                    next_wipe,
+                )
+                return False
+            weights = await get_member_score_weights()
+            rows = await conn.fetch(
+                "SELECT * FROM member_activity_stats WHERE period_id = $1", period_id
+            )
+            period_start = datetime.fromtimestamp(period_id, timezone.utc).strftime('%Y-%m-%d')
+            period_end = now.strftime('%Y-%m-%d')
+            queued = 0
+            for row in rows:
+                payload = {
+                    "coins": row['coins_earned'],
+                    "actions": row['actions_count'],
+                    "tasks": row['tasks_completed'],
+                    "messages": row['messages_count'],
+                    "images": row['images_count'],
+                    "videos": row['videos_count'],
+                    "media": row['images_count'] + row['videos_count'],
+                    "voice": row['voice_seconds'],
+                    "voice_seconds": row['voice_seconds'],
+                    "period_start": period_start,
+                    "period_end": period_end,
+                }
+                score = compute_member_score(payload, weights)
+                tier = member_score_tier(score)
+                result = await conn.execute(
+                    """
+                    INSERT INTO member_wipe_reports (period_id, user_id, payload, score, tier)
+                    VALUES ($1, $2, $3::jsonb, $4, $5)
+                    ON CONFLICT (period_id, user_id) DO NOTHING
+                    """,
+                    period_id, row['user_id'], json.dumps(payload, ensure_ascii=False),
+                    score, tier,
+                )
+                if result == "INSERT 0 1":
+                    queued += 1
+            await conn.execute(
+                "UPDATE member_wipe_runs SET finished_at = NOW(), reports_total = $2 "
+                "WHERE period_id = $1",
+                period_id, queued,
+            )
+            # Reports are safely stored at this point: only now reset the period stats.
+            await conn.execute(
+                "DELETE FROM member_activity_stats WHERE period_id = $1", period_id
+            )
+            await conn.execute(
+                "UPDATE member_stats_period SET period_id = $1, started_at = $2, "
+                "next_wipe_at = $3, last_wipe_at = $2 WHERE id = TRUE",
+                int(now.timestamp()), now, next_wipe,
+            )
+            print(f"[MemberWipe] Period {period_id} closed: {queued} reports queued.")
+            return True
+
+
+_last_wipe_countdown_text = None
+
+
+async def sync_hub_wipe_countdown(force: bool = False):
+    """Edit the existing hub message; never send a new one."""
+    global _last_wipe_countdown_text
+    period = await get_member_stats_period()
+    if not period:
+        return
+    text = format_wipe_countdown(period['next_wipe_at'])
+    if not force and text == _last_wipe_countdown_text:
+        return
+    channel_id = await get_hub_channel_id()
+    message_id = await get_hub_message_id()
+    if not channel_id or not message_id:
+        return
+    channel = BOT.get_channel(channel_id)
+    if channel is None:
+        return
+    try:
+        msg = await channel.fetch_message(message_id)
+    except discord.NotFound:
+        return
+    except Exception as exc:
+        print(f"[MemberWipe] Hub fetch failed: {exc}")
+        return
+    if not msg.embeds:
+        return
+    embed = msg.embeds[0].copy()
+    field_name = "Next Member Wipe"
+    for index, field in enumerate(embed.fields):
+        if field.name.startswith(field_name):
+            embed.set_field_at(index, name=field_name, value=text, inline=False)
+            break
+    else:
+        embed.add_field(name=field_name, value=text, inline=False)
+    try:
+        await msg.edit(embed=embed)
+        _last_wipe_countdown_text = text
+    except Exception as exc:
+        print(f"[MemberWipe] Hub countdown edit failed: {exc}")
+
+
+@tasks.loop(minutes=5)
+async def member_wipe_loop():
+    await BOT.wait_until_ready()
+    try:
+        wiped = await run_member_wipe_if_due()
+        await deliver_member_wipe_reports()
+        await sync_hub_wipe_countdown(force=wiped)
+    except Exception as exc:
+        print(f"[MemberWipe] Loop error: {exc}")
+
+
+@tasks.loop(minutes=5)
+async def smuggler_stock_loop():
+    await BOT.wait_until_ready()
+    try:
+        await sync_smuggler_stock()
+    except Exception as exc:
+        print(f"[SmugglerStock] Loop error: {exc}")
+
+
+_persistent_views_registered = False
+
+
+async def register_persistent_views():
+    global _persistent_views_registered
+    if _persistent_views_registered:
+        return
+    stock = await get_smuggler_stock()
+    BOT.add_view(ControlPanelView())
+    BOT.add_view(SmugglerBuyPanelView())
+    BOT.add_view(SmugglerSellPanelView())
+    BOT.add_view(SmugglerStockView(stock))
+    _persistent_views_registered = True
+    print("[Setup] Persistent views registered (hub, smuggler panels, smuggler stock).")
+
+
+# ==========================================
 # Events
 # ==========================================
 
@@ -7556,6 +8312,21 @@ async def is_flashbanged(user_id):
 async def on_message(message):
     if message.author.bot or not message.guild:
         return
+    if message.attachments:
+        _has_image = any(
+            att.content_type and att.content_type.startswith('image/')
+            for att in message.attachments
+        )
+        _has_video = any(
+            att.content_type and att.content_type.startswith('video/')
+            for att in message.attachments
+        )
+        if _has_image:
+            await record_member_activity(message.author.id, "image")
+        elif _has_video:
+            await record_member_activity(message.author.id, "video")
+    else:
+        await record_member_activity(message.author.id, "message")
     if await is_channel_blacklisted(message.channel.id):
         await BOT.process_commands(message)
         return
@@ -7725,6 +8496,7 @@ async def on_voice_state_update(member, before, after):
     except Exception as e:
         print(f"[Flashbang] pause/resume error: {e}")
 
+    prev_join = None
     async with _db_pool.acquire() as conn:
         if after.channel and not before.channel:
             now_ts = datetime.now(timezone.utc).timestamp()
@@ -7742,6 +8514,11 @@ async def on_voice_state_update(member, before, after):
                 member.id, member.guild.id, after.channel.id, now_ts,
             )
         elif before.channel and (not after.channel or after.channel != before.channel):
+            prev = await conn.fetchrow(
+                "SELECT join_timestamp FROM voice_tracking WHERE user_id = $1", member.id
+            )
+            if prev:
+                prev_join = prev['join_timestamp']
             await conn.execute("DELETE FROM voice_tracking WHERE user_id = $1", member.id)
             if after.channel:
                 now_ts = datetime.now(timezone.utc).timestamp()
@@ -7758,6 +8535,13 @@ async def on_voice_state_update(member, before, after):
                     """,
                     member.id, member.guild.id, after.channel.id, now_ts,
                 )
+    if prev_join:
+        elapsed = int(min(
+            max(0.0, datetime.now(timezone.utc).timestamp() - float(prev_join)),
+            MEMBER_VOICE_SEGMENT_CAP_SECONDS,
+        ))
+        if elapsed > 0:
+            await record_member_activity(member.id, "voice", elapsed)
 
 
 @BOT.event
@@ -8639,10 +9423,10 @@ async def voice_rewards_engine():
                 continue
             member = guild.get_member(user_id)
             if not member or member.bot:
-                updates.append(('delete', user_id))
+                updates.append(('delete', user_id, join_timestamp))
                 continue
             if not member.voice or not member.voice.channel:
-                updates.append(('delete', user_id))
+                updates.append(('delete', user_id, join_timestamp))
                 continue
             if await is_time_frozen_async(user_id):
                 continue
@@ -8667,6 +9451,7 @@ async def voice_rewards_engine():
                 updates.append(('reward', user_id, base_reward, now))
                 await update_daily_task_progress(user_id, "voice", 1)
 
+        voice_segments = []
         if updates:
             async with _db_pool.acquire() as conn:
                 async with conn.transaction():
@@ -8675,6 +9460,8 @@ async def voice_rewards_engine():
                             await conn.execute(
                                 "DELETE FROM voice_tracking WHERE user_id = $1", update[1]
                             )
+                            if update[2]:
+                                voice_segments.append((update[1], update[2]))
                         elif update[0] == 'reward':
                             user_id, amount, ts = update[1], update[2], update[3]
                             await conn.execute(
@@ -8689,6 +9476,13 @@ async def voice_rewards_engine():
                                 "UPDATE voice_tracking SET last_reward_timestamp = $1 WHERE user_id = $2",
                                 ts, user_id,
                             )
+        for seg_user_id, seg_join in voice_segments:
+            elapsed = int(min(
+                max(0.0, now - float(seg_join)),
+                MEMBER_VOICE_SEGMENT_CAP_SECONDS,
+            ))
+            if elapsed > 0:
+                await record_member_activity(seg_user_id, "voice", elapsed)
     except Exception as e:
         print(f"[voice_rewards_engine] Error: {e}")
 
@@ -8776,6 +9570,7 @@ async def explode_logic(user, guild, send_func):
         except Exception:
             pass
     await async_log_action(user.id, "KAMIKAZE_EXPLODE", f"فجر الغرفة {voice_channel.name}")
+    await record_member_activity(user.id, "action")
     async with _db_pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT kamikaze_uses FROM users WHERE user_id = $1", user.id
@@ -8924,6 +9719,7 @@ async def perform_joker_troll(actor, member, new_funny_name: str, reply, channel
             await async_log_action(
                 actor.id, "JOKER_TROLL", f"تغيير اسم {member.name} إلى {troll_nick}"
             )
+            await record_member_activity(actor.id, "action")
             try:
                 timestamp = int(expire_dt.timestamp())
                 dm_embed = discord.Embed(
@@ -11675,10 +12471,26 @@ async def on_ready():
         miner_production_loop.start()
     if not events_auto_expire_loop.is_running():
         events_auto_expire_loop.start()
+    if not member_wipe_loop.is_running():
+        member_wipe_loop.start()
+    if not smuggler_stock_loop.is_running():
+        smuggler_stock_loop.start()
     try:
         await _restore_event_views()
     except Exception as e:
         print(f"[Event] View restore on startup failed: {e}")
+    try:
+        await register_persistent_views()
+    except Exception as e:
+        print(f"[Setup] Persistent view registration failed: {e}")
+    try:
+        await sync_smuggler_stock(force=True)
+    except Exception as e:
+        print(f"[SmugglerStock] Startup sync failed: {e}")
+    try:
+        await sync_hub_wipe_countdown(force=True)
+    except Exception as e:
+        print(f"[MemberWipe] Startup countdown sync failed: {e}")
         
 
     async def init_daily_offer():
